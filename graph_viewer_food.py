@@ -98,6 +98,20 @@ SEM_ALPHA    = 0.28
 # ─────────────────────────────────────────────────────────────────────────────
 # Helpers
 # ─────────────────────────────────────────────────────────────────────────────
+def _wheel_units(event):
+    """Scroll units for a <MouseWheel> event, on any platform.
+
+    Windows reports multiples of 120 per notch; macOS reports small values
+    (about 1-10), which int(delta / 120) truncates to 0 so nothing scrolls.
+    """
+    d = event.delta
+    if d == 0:
+        return 0
+    if abs(d) >= 120:
+        return int(-d / 120)
+    return -1 if d > 0 else 1
+
+
 def group_label(sex, genotype, treatment):
     return f"{sex.upper()} : {genotype} : {treatment}"
 
@@ -650,7 +664,7 @@ class RichardsViewerApp:
                 if not canvas.winfo_exists(): return
                 if   e.num == 4: canvas.yview_scroll(-1, "units")
                 elif e.num == 5: canvas.yview_scroll( 1, "units")
-                else:            canvas.yview_scroll(int(-1 * e.delta / 120), "units")
+                else:            canvas.yview_scroll(_wheel_units(e), "units")
             except Exception:
                 pass
 

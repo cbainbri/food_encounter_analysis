@@ -37,6 +37,20 @@ warnings.filterwarnings('ignore')
 # Data Classes
 # =============================================================================
 
+def _wheel_units(event):
+    """Scroll units for a <MouseWheel> event, on any platform.
+
+    Windows reports multiples of 120 per notch; macOS reports small values
+    (about 1-10), which int(delta / 120) truncates to 0 so nothing scrolls.
+    """
+    d = event.delta
+    if d == 0:
+        return 0
+    if abs(d) >= 120:
+        return int(-d / 120)
+    return -1 if d > 0 else 1
+
+
 @dataclass
 class Comparison:
     """Represents a single pairwise comparison."""
@@ -1516,7 +1530,7 @@ class PermutationTestingGUI:
 
         # Mouse wheel scrolling
         def _on_mousewheel(event):
-            left_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            left_canvas.yview_scroll(_wheel_units(event), "units")
 
         def _bind_mousewheel(widget):
             widget.bind("<MouseWheel>", _on_mousewheel)           # Windows/macOS
@@ -1813,7 +1827,7 @@ class PermutationTestingGUI:
         canvas.bind("<Configure>",
                    lambda e: canvas.itemconfig(cw, width=e.width))
         canvas.bind("<MouseWheel>",
-                    lambda e: canvas.yview_scroll(int(-1*(e.delta/120)), "units"))
+                    lambda e: canvas.yview_scroll(_wheel_units(e), "units"))
         canvas.bind("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
         canvas.bind("<Button-5>", lambda e: canvas.yview_scroll( 1, "units"))
 

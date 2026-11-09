@@ -220,7 +220,7 @@ class AutoMaskNoseApp:
                     break
             # If not found in preferred list, fall back to any .pth in the folder
             if checkpoint is None and seg_dir.exists():
-                pths = sorted(seg_dir.glob("*.pth"))
+                pths = sorted(p for p in seg_dir.glob("*.pth") if not p.name.startswith('.'))  # skip macOS "._" files
                 if pths:
                     checkpoint = str(pths[0])
 

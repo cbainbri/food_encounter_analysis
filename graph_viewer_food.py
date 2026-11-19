@@ -1,31 +1,43 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Richards Viewer v5 (Tk + Matplotlib)
+Food Encounter Graph Viewer v6 (Tk + Matplotlib) — Richards analysis results.
 
-Changes from v4:
-  - Trace statistics (mean, 95% CI) pre-computed and cached at load time.
-    _plot_traces / _plot_off_traces read from cache — no groupby on every
-    refresh, making redraws near-instant.
-  - Groups panel, colour swatches, curve overlay toggle, violin options, and
-    OFF baseline source moved into a separate "Configure Groups & Display"
-    Toplevel dialog opened by one button.  Left panel is now just:
-    Load / file status / y-axis / display / figure size / export.
-  - Bootstrap CI ribbon: 2.5/97.5 percentile across replicate means (correct).
-  - Overlay: filters unconverged rows and handles bool-vs-string converged col.
-  - Per-tab Y-axis limits (stored/restored on tab switch).
-  - Violin error bars use bootstrap 95% CI (percentiles, not std/sqrt(N)).
-  - Gaussian ribbon smoothing option.
-  - SVG export: transparent background + ungroupable in PowerPoint/LibreOffice.
-  - Re-entrant refresh guard prevents tick/font interactions.
-  - Font sizes auto-scale with figure height (configurable).
-  - Per-tab tick spacing and Y decimal format (blank = auto).
+v6 (2026-11-19, Figure Arranger port from worm_graph_viewer_v1):
+  - Experiments: "Open folder…" finds every food bootstrap output folder
+    inside the folder you pick (a folder whose CSVs, or whose bootstrap_model/,
+    model_single/, model_double/, off_food_baselines/ subfolders, hold the
+    Richards output files).  "Add folder…" adds more at any time.  Files are
+    recognised by their columns exactly as v5's "Load CSVs (Auto-Detect)";
+    when a folder has several candidates, bootstrap_model/ wins.  Each
+    experiment loads the first time it is shown and stays cached.  Every tab
+    has its own Exp dropdown; the top-bar Exp sets all tabs at once.
+  - Controls live in rows at the top of each tab (no left sidebar, no
+    Configure popup): data / order, tab options + colours, axes / size.
+    Trace lines: one row for all groups plus "Per group…" for single groups.
+  - Colour by: Group palette / Sex (lab colours) / Treatment / Genotype, plus
+    a Colours… dialog for the series on the plot.  Group colours, order and
+    visibility are shared by every tab and experiment.
+  - Groups: every genotype in the data is listed (v5 showed only wt and
+    tph-1); wt, tph-1 still come first.
+  - Export data (XLSX/CSV) on every tab: exactly what the plot shows.
+  - SVG export with named layers ("H : wt : fed · violin", "… · mean").
+  - Figure Arranger tab (figure_tools/ in the suite root): uniform panel
+    sizes, templates rebuilt for any experiment, per-panel data export,
+    layered SVG / PDF / PNG.  Without figure_tools the viewer still works.
+Computed values (trace means / SEM / CIs, fit-curve overlays, violin means /
+percentile CIs) are unchanged from v5.
 """
+
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional, Dict, List, Tuple
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-from dataclasses import dataclass, field
-from typing import Optional, Dict, List, Tuple
 
 import pandas as pd
 import numpy as np
@@ -36,6 +48,27 @@ matplotlib.use("TkAgg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
+
+# ── figure_tools (suite root): arranger, editable SVG, data export ───────────
+_FT_DIR = Path(__file__).resolve().parent.parent / "figure_tools"
+try:
+    if _FT_DIR.is_dir() and str(_FT_DIR) not in sys.path:
+        sys.path.insert(0, str(_FT_DIR))
+    from svg_export import save_editable_svg
+    from plot_data import write_plot_export, XLSX_OK
+    from sex_colors import HERM_COLOR, MALE_COLOR, tint
+    from figure_arranger import FigureArranger
+    FT_OK, _FT_ERR = True, ""
+except Exception as _e:                      # viewer works without them
+    FT_OK, _FT_ERR = False, f"{type(_e).__name__}: {_e}"
+    save_editable_svg = write_plot_export = FigureArranger = None
+    XLSX_OK = False
+    HERM_COLOR, MALE_COLOR = "#BE1E2D", "#2E3192"
+
+    def tint(c, f):
+        return c
+    print(f"[food viewer] figure_tools unavailable ({_FT_ERR}) — "
+          "Figure Arranger and data export are off.")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # GraphPad Prism–style rcParams
@@ -91,9 +124,47 @@ DEFAULT_PALETTE = [
     "#33A02C", "#8B3FA8", "#FF7F00", "#1B9EBF", "#E69F00", "#CC79A7",
 ]
 
+# Colour by Treatment / Genotype
+CATEGORY_PALETTE = [
+    "#E8303A", "#2166AC", "#33A02C", "#8B3FA8", "#FF7F00", "#1B9EBF",
+    "#F0699B", "#B15928", "#56B4E9", "#009E73", "#E69F00", "#CC79A7",
+]
+
+# Named colours offered in the Colours… dropdowns
+NAMED_COLORS = {
+    "Lab herm red":  HERM_COLOR,
+    "Lab male blue": MALE_COLOR,
+    "Herm fed":      "#DB7373",
+    "Herm 30min":    "#DD4848",
+    "Herm 3hr":      "#A00000",
+    "Male fed":      "#2166AC",
+    "Male 30min":    "#0000FF",
+    "Male 3hr":      "#000099",
+    "Green":         "#33A02C",
+    "Purple":        "#8B3FA8",
+    "Orange":        "#FF7F00",
+    "Teal":          "#1B9EBF",
+    "Amber":         "#E69F00",
+    "Mauve":         "#CC79A7",
+    "Grey":          "#888888",
+    "Black":         "#000000",
+}
+
+COLOR_MODES = ["Group palette", "Sex (lab colours)", "Treatment", "Genotype"]
+_SEX_TREAT_TINT = [0.0, 0.35, 0.6, 0.75]    # Sex mode: lighter per treatment
+
+ORDER_PRESETS = ["Sex › Genotype › Treatment", "Sex › Treatment › Genotype",
+                 "Treatment › Sex › Genotype", "Genotype › Sex › Treatment", "Custom"]
+
+FIT_PARAMS = ["y_initial", "y_final", "A", "B", "M", "r_squared",
+              "food_detection_score", "food_encounter_score"]
+
 TRACE_X_MIN = -30
 TRACE_X_MAX  =  30
 SEM_ALPHA    = 0.28
+
+TAB_NAMES = ["Encounter Traces", "Fit Parameters", "OFF Baseline", "OFF Traces"]
+TAB_KINDS = ("trace", "violin", "violin", "trace")   # Figure Arranger size standard
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Helpers
@@ -242,18 +313,18 @@ def _postprocess_svg(svg_bytes: bytes) -> bytes:
     Post-process matplotlib SVG for PowerPoint / LibreOffice import:
       1. Remove patch_1/patch_2 background rects -> truly transparent.
       2. Clear residual white fills.
-      3. Unwrap <g id="figure_1"> so elements are ungroupable.
+      3. Unwrap <g id="figure_1"> so the import is ungroupable.
     """
     import xml.etree.ElementTree as ET
     import io as _io
-
     SVG_NS = "http://www.w3.org/2000/svg"
-    ET.register_namespace("",      SVG_NS)
-    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
-    ET.register_namespace("rdf",   "http://www.w3.org/1999/02/22-rdf-syntax-ns#")
-    ET.register_namespace("dc",    "http://purl.org/dc/elements/1.1/")
-    ET.register_namespace("cc",    "http://creativecommons.org/ns#")
-
+    for prefix, uri in [("", SVG_NS),
+                        ("xlink",    "http://www.w3.org/1999/xlink"),
+                        ("inkscape", "http://www.inkscape.org/namespaces/inkscape"),
+                        ("rdf",      "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
+                        ("dc",       "http://purl.org/dc/elements/1.1/"),
+                        ("cc",       "http://creativecommons.org/ns#")]:
+        ET.register_namespace(prefix, uri)
     root = ET.fromstring(svg_bytes)
 
     def _rm_bg(parent):
@@ -267,16 +338,16 @@ def _postprocess_svg(svg_bytes: bytes) -> bytes:
     for el in root.iter():
         s = el.get("style", "")
         if s:
-            for white in ("fill: #ffffff", "fill:#ffffff", "fill: white", "fill:white"):
-                s = s.replace(white, "fill: none")
+            for w in ("fill: #ffffff", "fill:#ffffff", "fill: white", "fill:white"):
+                s = s.replace(w, "fill: none")
             el.set("style", s)
 
     for child in list(root):
         if child.get("id") == "figure_1":
             idx = list(root).index(child)
             root.remove(child)
-            for i, grandchild in enumerate(child):
-                root.insert(idx + i, grandchild)
+            for i, gc in enumerate(child):
+                root.insert(idx + i, gc)
             break
 
     buf = _io.BytesIO()
@@ -284,83 +355,63 @@ def _postprocess_svg(svg_bytes: bytes) -> bytes:
     return buf.getvalue()
 
 
+def _gid_errorbar(eb, name: str):
+    """Name every part of an errorbar (point, caps, bars) for the SVG layers."""
+    try:
+        data_line, caplines, barcols = eb.lines
+        if data_line is not None:
+            data_line.set_gid(f"{name} · point")
+        for c in caplines:
+            c.set_gid(f"{name} · cap")
+        for b in barcols:
+            b.set_gid(f"{name} · bar")
+    except Exception:
+        pass
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# Simple Tk-native color picker (avoids KDE/system dialog)
+# Simple Tk-native colour picker (no system dialog — avoids macOS crash)
 # ─────────────────────────────────────────────────────────────────────────────
 _PICKER_SWATCHES = [
-    # Row 1 — Hermaphrodite reds (fed=#DB7373, 30min=#DD4848, 3hr=#A00000) + shades
-    "#DB7373","#DD4848","#A00000","#E8303A","#C0392B","#922B21","#7B241C","#641E16",
-    # Row 2 — Male blues (fed=#2166AC, 30min=#0000FF, 3hr=#000099) + shades
-    "#2166AC","#0000FF","#000099","#1B9EBF","#56B4E9","#003366","#4488CC","#001F6E",
-    # Row 3 — reds / oranges / yellows
     "#FF0000","#CC0000","#990000","#FF6600","#FF9900","#FFCC00","#FFFF00","#CCCC00",
-    # Row 2 — greens
     "#00FF00","#00CC00","#009900","#006600","#33A02C","#00FF99","#00CCAA","#009966",
-    # Row 3 — blues / cyans
     "#0000FF","#0000CC","#000099","#2166AC","#1B9EBF","#00CCFF","#00FFFF","#0099CC",
-    # Row 4 — purples / pinks
     "#FF00FF","#CC00CC","#990099","#8B3FA8","#CC79A7","#F0699B","#FF6699","#FF99CC",
-    # Row 5 — browns / oranges
     "#663300","#996633","#B15928","#CC9966","#FF7F00","#FFAA00","#E69F00","#FFCC66",
-    # Row 6 — greys / black / white
     "#000000","#333333","#666666","#999999","#BBBBBB","#CCCCCC","#DDDDDD","#FFFFFF",
-    # Row 7 — palette defaults
-    "#E8303A","#2166AC","#33A02C","#8B3FA8","#FF7F00","#1B9EBF","#F0699B","#B15928",
-    "#56B4E9","#009E73","#E69F00","#CC79A7","#888888","#444444","#222222","#EEEEEE",
-    # Sampled from your data traces
     "#DB7373","#DD4848","#A00000","#C0392B","#E74C3C","#922B21","#7B241C","#641E16",
 ]
 
 def _ask_color(parent, initial_color: str = "#888888", title: str = "Choose colour") -> str | None:
-    """
-    Simple Tkinter-native color chooser.
-    Returns the chosen hex string, or None if cancelled.
-    """
     result = [None]
-
     dlg = tk.Toplevel(parent)
     dlg.title(title)
     dlg.resizable(False, False)
     dlg.grab_set()
 
     COLS = 8
-    SW   = 28   # swatch size px
-
-    # ── Swatch grid ──────────────────────────────────────────────────────
-    ttk.Label(dlg, text="▶ Hermaphrodite reds: fed · 30 min · 3 hr",
-              font=("", 8), foreground="#A00000").pack(anchor="w", padx=8, pady=(6, 0))
-    ttk.Label(dlg, text="▶ Male blues: fed · 30 min · 3 hr",
-              font=("", 8), foreground="#2166AC").pack(anchor="w", padx=8, pady=(0, 2))
     grid = ttk.Frame(dlg, padding=8)
     grid.pack()
-
     current_hex = [initial_color.upper()]
-
-    preview_var = tk.StringVar(value=current_hex[0])
 
     def _pick(hex_col):
         current_hex[0] = hex_col.upper()
-        preview_var.set(current_hex[0])
         hex_e.delete(0, tk.END)
         hex_e.insert(0, current_hex[0])
         preview_lbl.config(bg=current_hex[0])
 
-    for idx, col in enumerate(_PICKER_SWATCHES):
-        r, c = divmod(idx, COLS)
-        btn = tk.Button(grid, bg=col, width=2, relief="flat", bd=1,
-                        activebackground=col,
-                        command=lambda h=col: _pick(h))
-        btn.grid(row=r, column=c, padx=1, pady=1, ipadx=2, ipady=4)
+    for i, col in enumerate(_PICKER_SWATCHES):
+        r, c = divmod(i, COLS)
+        tk.Button(grid, bg=col, width=2, relief="flat", bd=1, activebackground=col,
+                  command=lambda h=col: _pick(h)).grid(row=r, column=c, padx=1, pady=1,
+                                                       ipadx=2, ipady=4)
 
-    # ── Hex entry + preview ───────────────────────────────────────────────
     bot = ttk.Frame(dlg, padding=(8, 0, 8, 8))
     bot.pack(fill=tk.X)
-
     ttk.Label(bot, text="Hex:").pack(side=tk.LEFT)
     hex_e = ttk.Entry(bot, width=9)
     hex_e.insert(0, current_hex[0])
     hex_e.pack(side=tk.LEFT, padx=(2, 6))
-
     preview_lbl = tk.Label(bot, bg=initial_color, width=4, relief="sunken", bd=2)
     preview_lbl.pack(side=tk.LEFT, padx=(0, 6))
 
@@ -369,30 +420,31 @@ def _ask_color(parent, initial_color: str = "#888888", title: str = "Choose colo
         if not val.startswith("#"):
             val = "#" + val
         try:
-            dlg.winfo_rgb(val)   # raises if invalid
+            dlg.winfo_rgb(val)
             current_hex[0] = val.upper()
             preview_lbl.config(bg=current_hex[0])
         except Exception:
             pass
-
     hex_e.bind("<KeyRelease>", _hex_changed)
 
     def _ok():
         result[0] = current_hex[0]
         dlg.destroy()
-
-    def _cancel():
-        dlg.destroy()
-
     ttk.Button(bot, text="OK",     command=_ok).pack(side=tk.RIGHT, padx=(4, 0))
-    ttk.Button(bot, text="Cancel", command=_cancel).pack(side=tk.RIGHT)
-
+    ttk.Button(bot, text="Cancel", command=dlg.destroy).pack(side=tk.RIGHT)
     dlg.wait_window()
     return result[0]
 
 
+def _color_name(hex_color: str) -> str:
+    for name, c in NAMED_COLORS.items():
+        if c.lower() == str(hex_color).lower():
+            return name
+    return str(hex_color).upper()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# Data structures
+# Data model
 # ─────────────────────────────────────────────────────────────────────────────
 @dataclass
 class GroupConfig:
@@ -400,11 +452,12 @@ class GroupConfig:
     genotype:  str
     treatment: str
     visible:   bool = True
-    color:     str  = "#888888"
-    # Per-group display toggles
+    color:     str  = "#888888"        # "Group palette" colour
+    override:  Optional[str] = None    # picked in Colours… (wins over Colour by)
+    # Per-group trace lines
     show_raw_mean: bool = True
     show_raw_sem:  bool = True
-    show_fit_line: bool = False
+    show_fit_line: bool = True
     show_fit_ci:   bool = False
 
     @property
@@ -414,77 +467,165 @@ class GroupConfig:
     def label(self): return group_label(self.sex, self.genotype, self.treatment)
 
 
+DATA_KINDS = ("original_traces", "bootstrap_traces", "fit_params",
+              "off_baseline_boot", "off_baseline_ind", "off_traces")
+KIND_LABELS = {"original_traces": "orig traces", "bootstrap_traces": "boot traces",
+               "fit_params": "fit params", "off_baseline_boot": "OFF boot",
+               "off_baseline_ind": "OFF ind", "off_traces": "OFF traces"}
+
+
 @dataclass
-class LoadedData:
-    original_traces:   Optional[pd.DataFrame] = None
-    bootstrap_traces:  Optional[pd.DataFrame] = None
-    fit_params:        Optional[pd.DataFrame] = None
-    off_baseline_boot: Optional[pd.DataFrame] = None
-    off_baseline_ind:  Optional[pd.DataFrame] = None
-    off_traces:        Optional[pd.DataFrame] = None
+class Experiment:
+    """One food bootstrap output folder."""
+    name: str
+    path: Path
+    files: Dict[str, Path] = field(default_factory=dict)       # kind -> CSV
+    data: Dict[str, pd.DataFrame] = field(default_factory=dict)
+    loaded: bool = False
+    error: str = ""
+    on_cache: Dict[float, Dict] = field(default_factory=dict)  # sigma -> stats
+    off_cache: Dict[float, Dict] = field(default_factory=dict)
+    overlay_cache: Optional[Dict] = None
+
+
+def classify_csv(cols, filepath) -> Optional[str]:
+    """Which Richards output a CSV is, from its columns (v5 Auto-Detect rules)."""
+    cols  = set(cols)
+    fname = str(filepath).lower()
+    if {"y_initial", "y_final", "B", "M", "r_squared", "bootstrap_replicate"}.issubset(cols):
+        return "fit_params"
+    if {"time_rel", "speed", "treatment", "sex", "strain_genotype"}.issubset(cols):
+        if "off" in fname and any(k in fname for k in ("window", "trace", "windowed")):
+            return "off_traces"
+        if {"assay_num", "track_num"}.issubset(cols):
+            return "original_traces"
+        if "bootstrap_replicate" in cols:
+            return "bootstrap_traces"
+        if "original" in fname:
+            return "original_traces"
+        return "bootstrap_traces"
+    if {"baseline_speed", "treatment", "sex", "strain_genotype"}.issubset(cols):
+        if "bootstrap_replicate" in cols or "sample_size" in cols:
+            return "off_baseline_boot"
+        if {"assay_num", "track_num"}.issubset(cols):
+            return "off_baseline_ind"
+        return "off_baseline_boot" if "bootstrap" in fname else "off_baseline_ind"
+    return None
+
+
+# Subfolders the bootstrap script writes; searched in this order (first file
+# of each kind wins, so bootstrap_model/ beats model_single/ etc.)
+KNOWN_SUBDIRS = ("bootstrap_model", "model_single", "model_double", "off_food_baselines")
+_SEARCH = ("bootstrap_model", ".", "model_single", "model_double", "off_food_baselines")
+_SKIP_DIRS = {"behavioral_context", "permutation_data", "diagnostics", "__pycache__"}
+
+
+def experiment_sources(d: Path) -> Dict[str, Path]:
+    """kind -> CSV for the Richards outputs in folder d (header-only reads)."""
+    found: Dict[str, Path] = {}
+    for sub in _SEARCH:
+        dd = d if sub == "." else d / sub
+        if not dd.is_dir():
+            continue
+        for f in sorted(dd.glob("*.csv")):
+            if f.name.startswith("."):          # macOS "._" AppleDouble files
+                continue
+            try:
+                cols = pd.read_csv(f, nrows=0).columns
+            except Exception:
+                continue
+            kind = classify_csv(cols, f)
+            if kind and kind not in found:
+                found[kind] = f
+    return found
+
+
+def discover_experiments(root: Path, max_depth: int = 6) -> List[Tuple[Path, Dict[str, Path]]]:
+    """Every output folder at or below root, with its files."""
+    root = Path(root).resolve()
+    out = []
+    for dirpath, dirnames, _files in os.walk(root):
+        d = Path(dirpath)
+        depth = len(d.relative_to(root).parts)
+        dirnames[:] = sorted(x for x in dirnames
+                             if not x.startswith(".") and x not in _SKIP_DIRS)
+        if depth >= max_depth:
+            dirnames[:] = []
+        src = experiment_sources(d)
+        if src:
+            out.append((d, src))
+            dirnames[:] = [x for x in dirnames if x not in KNOWN_SUBDIRS]
+    return out
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Main application
 # ─────────────────────────────────────────────────────────────────────────────
 class RichardsViewerApp:
+    _DEFAULT_MIN_SPACING = 0.8
+
+    # Figure Arranger host interface
+    xlsx_ok = XLSX_OK
+    recolor_on_load = False      # keep the colours chosen here
+
     def __init__(self, root: tk.Tk):
-        # Guard MUST be first — refresh() is called at end of __init__
         self._in_refresh = False
-
+        self._loading = False
         self.root = root
-        self.root.title("Richards Viewer v5")
+        self.root.title("Food Encounter Graph Viewer v6")
+        self.root.geometry("1450x920")
 
-        self.data   = LoadedData()
+        self.experiments: Dict[str, Experiment] = {}
         self.groups: Dict[Tuple, GroupConfig] = {}
+        self.custom_order: List[Tuple] = []
+        self._plot_export: Dict[int, Optional[dict]] = {}
+        self._overlay_t = np.linspace(-30, 30, 400)
 
-        # Pre-computed stat caches — rebuilt only on load
-        self._on_cache:      Dict = {}
-        self._off_cache:     Dict = {}
-        self._overlay_t      = np.linspace(-30, 30, 400)
-        self._overlay_cache: Dict = {}
+        n = len(TAB_NAMES)
+        self.global_exp_var = tk.StringVar()
+        self.tab_exp  = [tk.StringVar() for _ in range(n)]
+        self.tab_sex  = [tk.StringVar(value="All") for _ in range(n)]
+        self.tab_geno = [tk.StringVar(value="All") for _ in range(n)]
+        self.tab_trt  = [tk.StringVar(value="All") for _ in range(n)]
+        self.order_var  = tk.StringVar(value=ORDER_PRESETS[0])
+        self.color_mode = tk.StringVar(value=COLOR_MODES[0])
 
-        # ── Settings (shared with Configure dialog) ───────────────────────
-        self.show_overlay     = tk.BooleanVar(value=True)
+        # Trace lines (applied to all groups; "Per group…" for single groups)
         self.show_raw_mean    = tk.BooleanVar(value=True)
         self.show_raw_sem     = tk.BooleanVar(value=True)
+        self.show_overlay     = tk.BooleanVar(value=True)
         self.show_overlay_ci  = tk.BooleanVar(value=False)
         self.overlay_ci_mode  = tk.StringVar(value="ci")   # "ci" or "sem"
+        self.smooth_sigma     = tk.StringVar(value="0")
+        self.show_legend      = tk.BooleanVar(value=True)
+        self.show_xlabel      = tk.BooleanVar(value=True)
+
+        # Violins
         self.param_var      = tk.StringVar(value="y_initial")
+        self.off_source     = tk.StringVar(value="bootstrap")
         self.violin_auto_w  = tk.BooleanVar(value=True)
         self.violin_w       = tk.StringVar(value="0.5")
         self.violin_auto_bw = tk.BooleanVar(value=False)
         self.violin_bw      = tk.StringVar(value="0.3")
-        self.min_spacing    = tk.StringVar(value="0.8")
-        self.off_source     = tk.StringVar(value="bootstrap")
-        self.smooth_sigma   = tk.StringVar(value="0")
+        self.min_spacing    = tk.StringVar(value=str(self._DEFAULT_MIN_SPACING))
 
-        # ── Y-axis: widgets show/edit the ACTIVE tab's state ──────────────
-        # _tab_ylim_state[i] = (auto:bool, ymin:str, ymax:str)
-        self._tab_ylim_state = [(True, "0", "0.35")] * 4
-        self._active_tab_idx = 0
-
-        self.auto_ylim   = tk.BooleanVar(value=True)
-        self.show_xlabel = tk.BooleanVar(value=True)
-        self.show_legend = tk.BooleanVar(value=True)
-
-        # ── Per-tab title overrides ───────────────────────────────────────
-        self.tab_titles = [tk.StringVar() for _ in range(4)]
-
-        # ── Font sizes ────────────────────────────────────────────────────
+        # Axes / titles / fonts / size (per tab)
+        self.y_auto = [tk.BooleanVar(value=True) for _ in range(n)]
+        self.y_min  = [tk.StringVar(value="0") for _ in range(n)]
+        self.y_max  = [tk.StringVar(value="0.35") for _ in range(n)]
+        self.tab_titles = [tk.StringVar() for _ in range(n)]
+        self.ytick_step = [tk.StringVar() for _ in range(n)]
+        self.xtick_step = [tk.StringVar() for _ in range(n)]
+        self.ydecimal_n = [tk.StringVar() for _ in range(n)]
+        self.fig_w = [tk.StringVar(value="10") for _ in range(n)]
+        self.fig_h = [tk.StringVar(value="6") for _ in range(n)]
         self.font_auto     = tk.BooleanVar(value=True)
         self.font_title_sz = tk.StringVar(value="13")
         self.font_label_sz = tk.StringVar(value="12")
         self.font_tick_sz  = tk.StringVar(value="10")
 
-        # ── Per-tab tick spacing (blank or 0 = matplotlib auto) ───────────
-        self.ytick_step = [tk.StringVar(value="") for _ in range(4)]
-        self.xtick_step = [tk.StringVar(value="") for _ in range(4)]
-        # Y decimal places: blank = ScalarFormatter auto, digit = FormatStrFormatter
-        self.ydecimal_n = [tk.StringVar(value="") for _ in range(4)]
-
-        self._cfg_win = None
-        self._cfg_display_vars: Dict = {}   # key -> {field: BooleanVar}
+        self._colors_win = self._arrange_win = self._lines_win = None
+        self.arranger = None
 
         self._build_ui()
         self.refresh()
@@ -493,690 +634,722 @@ class RichardsViewerApp:
     # UI construction
     # ─────────────────────────────────────────────────────────────────────────
     def _build_ui(self):
-        main = ttk.Frame(self.root)
-        main.pack(fill=tk.BOTH, expand=True)
-        left = ttk.Frame(main, width=240)
-        left.pack(side=tk.LEFT, fill=tk.Y, padx=(6, 0), pady=6)
-        left.pack_propagate(False)
-        self._build_left(left)
-        right = ttk.Frame(main)
-        right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=6, pady=6)
-        self._build_tabs(right)
+        top = ttk.Frame(self.root, padding=(6, 6, 6, 0))
+        top.pack(side=tk.TOP, fill=tk.X)
+        ttk.Button(top, text="Open folder…",
+                   command=lambda: self.open_folder(add=False)).pack(side=tk.LEFT)
+        ttk.Button(top, text="Add folder…",
+                   command=lambda: self.open_folder(add=True)).pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Label(top, text="Exp (all tabs):").pack(side=tk.LEFT)
+        self.global_exp_cb = ttk.Combobox(top, textvariable=self.global_exp_var,
+                                          state="readonly", width=34, values=[])
+        self.global_exp_cb.pack(side=tk.LEFT, padx=(2, 10))
+        self.global_exp_cb.bind("<<ComboboxSelected>>", lambda _: self._on_global_exp())
+        self.exp_status = ttk.Label(top, text="Open a folder: every food bootstrap output "
+                                              "folder inside it becomes an experiment.",
+                                    foreground="gray", font=("", 9))
+        self.exp_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        if not FT_OK:
+            ttk.Label(self.root, foreground="red", font=("", 9),
+                      text=f"figure_tools could not be loaded ({_FT_ERR}) — Figure Arranger "
+                           "and Export data are off; everything else works.").pack(
+                side=tk.TOP, anchor="w", padx=6)
+        body = ttk.Frame(self.root, padding=6)
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self._build_tabs(body)
 
-    def _build_left(self, p):
-        ttk.Button(p, text="Load CSVs  (Auto-Detect)",
-                   command=self.load_csvs).pack(fill=tk.X, pady=(0, 4))
+    # small widget helpers ----------------------------------------------------
+    def _lbl(self, parent, text, padx=(0, 0)):
+        ttk.Label(parent, text=text).pack(side=tk.LEFT, padx=padx)
 
-        sf = ttk.LabelFrame(p, text="Loaded files", padding=4)
-        sf.pack(fill=tk.X, pady=(0, 6))
-        self.lbl_orig = ttk.Label(sf, text="Orig. traces:      \u2717", foreground="gray")
-        self.lbl_boot = ttk.Label(sf, text="Bootstrap traces:  \u2717", foreground="gray")
-        self.lbl_fit  = ttk.Label(sf, text="Fit params:        \u2717", foreground="gray")
-        self.lbl_offb = ttk.Label(sf, text="OFF baseline boot: \u2717", foreground="gray")
-        self.lbl_offi = ttk.Label(sf, text="OFF baseline ind:  \u2717", foreground="gray")
-        self.lbl_offt = ttk.Label(sf, text="OFF traces (opt):  \u2717", foreground="gray")
-        for lbl in (self.lbl_orig, self.lbl_boot, self.lbl_fit,
-                    self.lbl_offb, self.lbl_offi, self.lbl_offt):
-            lbl.pack(anchor="w")
+    def _entry(self, parent, var, width=5, label=None, cmd=None, padx=(2, 6)):
+        if label:
+            ttk.Label(parent, text=label).pack(side=tk.LEFT)
+        e = ttk.Entry(parent, textvariable=var, width=width)
+        e.pack(side=tk.LEFT, padx=padx)
+        for ev in ("<Return>", "<FocusOut>"):
+            e.bind(ev, lambda _e: (cmd or self.refresh)())
+        return e
 
-        ttk.Separator(p, orient="horizontal").pack(fill=tk.X, pady=6)
-        ttk.Button(p, text="\u2699  Configure Groups & Display",
-                   command=self._open_configure).pack(fill=tk.X, pady=(0, 6))
-        ttk.Separator(p, orient="horizontal").pack(fill=tk.X, pady=6)
+    def _check(self, parent, text, var, cmd=None, padx=(0, 8)):
+        ttk.Checkbutton(parent, text=text, variable=var,
+                        command=cmd or self.refresh).pack(side=tk.LEFT, padx=padx)
 
-        # Y-axis (active tab) — widgets are backed by _tab_ylim_state
-        yf = ttk.LabelFrame(p, text="Y-axis  (active tab)", padding=4)
-        yf.pack(fill=tk.X, pady=(0, 4))
-        ttk.Checkbutton(yf, text="Auto", variable=self.auto_ylim,
-                        command=self._on_ylim_change).pack(anchor="w")
-        row = ttk.Frame(yf); row.pack(fill=tk.X)
-        ttk.Label(row, text="Min").pack(side=tk.LEFT)
-        self.ymin_e = ttk.Entry(row, width=7)
-        self.ymin_e.insert(0, "0"); self.ymin_e.pack(side=tk.LEFT, padx=2)
-        ttk.Label(row, text="Max").pack(side=tk.LEFT)
-        self.ymax_e = ttk.Entry(row, width=7)
-        self.ymax_e.insert(0, "0.35"); self.ymax_e.pack(side=tk.LEFT, padx=2)
-        for w in (self.ymin_e, self.ymax_e):
-            w.bind("<KeyRelease>", lambda _: self._on_ylim_change())
-            w.bind("<FocusOut>",   lambda _: self._on_ylim_change())
+    def _combo(self, parent, var, values, width, label=None, cmd=None):
+        if label:
+            ttk.Label(parent, text=label).pack(side=tk.LEFT)
+        cb = ttk.Combobox(parent, textvariable=var, values=values, state="readonly", width=width)
+        cb.pack(side=tk.LEFT, padx=(2, 8))
+        cb.bind("<<ComboboxSelected>>", lambda _e: (cmd or self.refresh)())
+        return cb
 
-        df_ = ttk.LabelFrame(p, text="Display", padding=4)
-        df_.pack(fill=tk.X, pady=(0, 4))
-        ttk.Checkbutton(df_, text="X-axis labels", variable=self.show_xlabel,
-                        command=self.refresh).pack(anchor="w")
-        ttk.Checkbutton(df_, text="Legend",        variable=self.show_legend,
-                        command=self.refresh).pack(anchor="w")
-
-        ff = ttk.LabelFrame(p, text="Figure size  (active tab, inches)", padding=4)
-        ff.pack(fill=tk.X, pady=(0, 4))
-        self.fig_tab_lbl = ttk.Label(ff, text="", font=("", 8), foreground="gray")
-        self.fig_tab_lbl.pack(anchor="w")
-        row = ttk.Frame(ff); row.pack(fill=tk.X)
-        ttk.Label(row, text="W").pack(side=tk.LEFT)
-        self.fig_w = ttk.Entry(row, width=6); self.fig_w.insert(0, "10")
-        self.fig_w.pack(side=tk.LEFT, padx=2)
-        ttk.Label(row, text="H").pack(side=tk.LEFT)
-        self.fig_h = ttk.Entry(row, width=6); self.fig_h.insert(0, "6")
-        self.fig_h.pack(side=tk.LEFT, padx=2)
-        ttk.Label(ff, text="Tip: same W and H \u2192 square axes area",
-                  font=("", 7), foreground="gray").pack(anchor="w")
-        ttk.Button(ff, text="Apply to this tab",
-                   command=self._apply_fig_size).pack(fill=tk.X, pady=(2, 0))
-        ttk.Button(ff, text="Apply to all tabs",
-                   command=self._apply_fig_size_all).pack(fill=tk.X, pady=(2, 0))
-
-        ttk.Separator(p, orient="horizontal").pack(fill=tk.X, pady=6)
-        ttk.Button(p, text="Export figure  (PNG / SVG / PDF)",
-                   command=self._export_figure).pack(fill=tk.X, pady=(0, 10))
+    def _sep(self, parent):
+        ttk.Separator(parent, orient="vertical").pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=2)
 
     def _build_tabs(self, parent):
         self.nb = ttk.Notebook(parent)
         self.nb.pack(fill=tk.BOTH, expand=True)
-
-        self.tab_traces  = ttk.Frame(self.nb)
-        self.tab_fit     = ttk.Frame(self.nb)
-        self.tab_offbase = ttk.Frame(self.nb)
-        self.tab_offtr   = ttk.Frame(self.nb)
-
-        self.nb.add(self.tab_traces,  text="Encounter Traces")
-        self.nb.add(self.tab_fit,     text="Fit Parameters  (violin)")
-        self.nb.add(self.tab_offbase, text="OFF Baseline  (violin)")
-        self.nb.add(self.tab_offtr,   text="OFF Traces")
+        self.tab_frames = [ttk.Frame(self.nb) for _ in TAB_NAMES]
+        for f, name in zip(self.tab_frames, TAB_NAMES):
+            self.nb.add(f, text=name)
+        self.tab_arranger = ttk.Frame(self.nb)
+        self.nb.add(self.tab_arranger, text="Figure Arranger")
         self.nb.bind("<<NotebookTabChanged>>", lambda _: self._on_tab_change())
 
-        # left=0.15 gives adequate room for y-axis labels even at small sizes
-        VIOLIN_MARGINS = dict(left=0.15, right=0.97, top=0.93, bottom=0.32)
-        TRACE_MARGINS  = dict(left=0.15, right=0.97, top=0.92, bottom=0.12)
-        WORKSPACE_BG   = "#ffffff"
+        self._tab_exp_cbs, self._sex_cbs, self._geno_cbs, self._trt_cbs = {}, {}, {}, {}
+        self._tab_send_lbls = {}
+        self._fig_margins, self._fig_canvas = {}, {}
+        self._fig_workspace, self._fig_win_id = {}, {}
 
-        self._fig_margins   = {}
-        self._fig_canvas    = {}
-        self._fig_workspace = {}
-        self._fig_win_id    = {}
+        violin_m = dict(left=0.15, right=0.97, top=0.93, bottom=0.32)
+        trace_m  = dict(left=0.15, right=0.97, top=0.92, bottom=0.12)
+        margins = [trace_m, violin_m, violin_m, trace_m]
+        rows = [self._row_traces, self._row_fit, self._row_offbase, self._row_traces]
+        self.figs, self.axes, self.canvases = [], [], []
+        for idx, tab in enumerate(self.tab_frames):
+            ctrl = ttk.Frame(tab)
+            ctrl.pack(side=tk.TOP, fill=tk.X, padx=4, pady=(4, 2))
+            self._row_data(ctrl, idx)
+            rows[idx](ctrl, idx)
+            fig, ax, canvas = self._make_tab(tab, idx, dict(margins[idx]))
+            self.figs.append(fig); self.axes.append(ax); self.canvases.append(canvas)
+        self.fig_tr, self.fig_fit, self.fig_ob, self.fig_ot = self.figs
+        self.ax_tr, self.ax_fit, self.ax_ob, self.ax_ot = self.axes
+        self.canvas_tr, self.canvas_fit, self.canvas_ob, self.canvas_ot = self.canvases
 
-        def _make_tab(tab, margins, default_w=10, default_h=6):
-            workspace = tk.Canvas(tab, bg=WORKSPACE_BG, highlightthickness=0)
-            workspace.pack(fill=tk.BOTH, expand=True, side=tk.TOP)
+        if FT_OK:
+            try:
+                self.arranger = FigureArranger(self.tab_arranger, self)
+                self._bind_wheel(self.arranger.cv)
+            except Exception as e:
+                self.arranger = None
+                ttk.Label(self.tab_arranger, foreground="red",
+                          text=f"Figure Arranger failed to start: {e}").pack(padx=20, pady=20)
+        else:
+            ttk.Label(self.tab_arranger, foreground="red",
+                      text=f"Figure Arranger unavailable — figure_tools could not be loaded "
+                           f"({_FT_ERR}).").pack(padx=20, pady=20)
 
-            fig = Figure(figsize=(default_w, default_h), facecolor="none")
-            ax  = fig.add_subplot(111)
-            ax.set_facecolor("none")
-            fig.subplots_adjust(**margins)
+    @staticmethod
+    def _bind_wheel(cv):
+        def _y(e):
+            cv.yview_scroll(-1 if getattr(e, "num", 0) == 4 else 1 if getattr(e, "num", 0) == 5
+                            else _wheel_units(e), "units")
+        def _x(e):
+            cv.xview_scroll(_wheel_units(e), "units")
+        cv.bind("<MouseWheel>", _y)
+        cv.bind("<Shift-MouseWheel>", _x)
+        cv.bind("<Button-4>", _y)
+        cv.bind("<Button-5>", _y)
 
-            mpl_canvas = FigureCanvasTkAgg(fig, master=workspace)
-            widget     = mpl_canvas.get_tk_widget()
-            dpi        = fig.dpi
-            px_w, px_h = int(default_w * dpi), int(default_h * dpi)
-            widget.config(width=px_w, height=px_h, bg=WORKSPACE_BG)
-            win_id = workspace.create_window(0, 0, window=widget, anchor="nw")
+    # ── control rows ────────────────────────────────────────────────────────
+    def _row_data(self, ctrl, idx):
+        """Row 1 (every tab): which data, and in which order."""
+        row = ttk.Frame(ctrl); row.pack(fill=tk.X, pady=(0, 2))
+        self._tab_exp_cbs[idx] = self._combo(row, self.tab_exp[idx], [], 26, "Exp:",
+                                             cmd=self.refresh)
+        self._sex_cbs[idx]  = self._combo(row, self.tab_sex[idx],  ["All"], 6,  "Sex:")
+        self._geno_cbs[idx] = self._combo(row, self.tab_geno[idx], ["All"], 12, "Genotype:")
+        self._trt_cbs[idx]  = self._combo(row, self.tab_trt[idx],  ["All"], 8,  "Treatment:")
+        self._sep(row)
+        self._combo(row, self.order_var, ORDER_PRESETS, 24, "Order:", cmd=self._on_order_preset)
+        ttk.Button(row, text="Arrange / show…", command=self._open_arrange).pack(side=tk.LEFT)
 
-            def _center(event, ws=workspace, wid=win_id, fw=px_w, fh=px_h):
-                x = max(0, (event.width  - fw) // 2)
-                y = max(0, (event.height - fh) // 2)
-                ws.coords(wid, x, y)
-            workspace.bind("<Configure>", _center)
+    def _colour_widgets(self, row):
+        self._sep(row)
+        self._combo(row, self.color_mode, COLOR_MODES, 16, "Colour by:", cmd=self._on_color_mode)
+        ttk.Button(row, text="Colours…", command=self._open_colors).pack(side=tk.LEFT)
 
-            toolbar_frame = ttk.Frame(tab)
-            toolbar_frame.pack(side=tk.BOTTOM, fill=tk.X)
-            NavigationToolbar2Tk(mpl_canvas, toolbar_frame)
+    def _axes_row(self, ctrl, idx, x_step=False):
+        row = ttk.Frame(ctrl); row.pack(fill=tk.X)
+        self._lbl(row, "Y:")
+        self._check(row, "Auto", self.y_auto[idx], padx=(2, 4))
+        self._entry(row, self.y_min[idx], 6, "min")
+        self._entry(row, self.y_max[idx], 6, "max")
+        self._entry(row, self.ytick_step[idx], 5, "Y step")
+        if x_step:
+            self._entry(row, self.xtick_step[idx], 5, "X step")
+        self._entry(row, self.ydecimal_n[idx], 3, "decimals")
+        self._sep(row)
+        self._entry(row, self.tab_titles[idx], 16, "Title")
+        self._sep(row)
+        self._check(row, "Auto fonts", self.font_auto, padx=(0, 4))
+        self._entry(row, self.font_title_sz, 3, "T", padx=(1, 3))
+        self._entry(row, self.font_label_sz, 3, "L", padx=(1, 3))
+        self._entry(row, self.font_tick_sz, 3, "K", padx=(1, 3))
+        self._sep(row)
+        self._entry(row, self.fig_w[idx], 5, "W", cmd=lambda: None, padx=(1, 3))
+        self._entry(row, self.fig_h[idx], 5, "H (in)", cmd=lambda: None, padx=(1, 3))
+        ttk.Button(row, text="Apply", style="Toolbutton",
+                   command=lambda i=idx: self._apply_fig_size(i)).pack(side=tk.LEFT)
+        ttk.Button(row, text="All tabs", style="Toolbutton",
+                   command=lambda i=idx: self._apply_fig_size_all(i)).pack(side=tk.LEFT)
 
-            self._fig_margins[fig]   = margins
-            self._fig_canvas[fig]    = mpl_canvas
-            self._fig_workspace[fig] = workspace
-            self._fig_win_id[fig]    = win_id
-            return fig, ax, mpl_canvas
+    def _row_traces(self, ctrl, idx):
+        row = ttk.Frame(ctrl); row.pack(fill=tk.X, pady=(0, 2))
+        self._lbl(row, "Lines (all groups):", padx=(0, 4))
+        self._check(row, "Trace", self.show_raw_mean, cmd=self._apply_lines_all, padx=(0, 4))
+        self._check(row, "SEM / CI", self.show_raw_sem, cmd=self._apply_lines_all, padx=(0, 4))
+        if idx == 0:
+            self._check(row, "Model fit", self.show_overlay, cmd=self._apply_lines_all, padx=(0, 4))
+            self._check(row, "Fit band", self.show_overlay_ci, cmd=self._apply_lines_all,
+                        padx=(0, 2))
+            for txt, val in (("95% CI", "ci"), ("SEM", "sem")):
+                ttk.Radiobutton(row, text=txt, variable=self.overlay_ci_mode, value=val,
+                                command=self.refresh).pack(side=tk.LEFT, padx=(0, 2))
+        ttk.Button(row, text="Per group…", command=self._open_lines).pack(side=tk.LEFT, padx=(4, 0))
+        self._sep(row)
+        self._entry(row, self.smooth_sigma, 4, "Smoothing σ")
+        self._check(row, "Legend", self.show_legend)
+        self._check(row, "X labels", self.show_xlabel)
+        self._colour_widgets(row)
+        self._axes_row(ctrl, idx, x_step=True)
 
-        self.fig_tr,  self.ax_tr,  self.canvas_tr  = _make_tab(self.tab_traces,  TRACE_MARGINS)
-        self.fig_fit, self.ax_fit, self.canvas_fit  = _make_tab(self.tab_fit,     VIOLIN_MARGINS)
-        self.fig_ob,  self.ax_ob,  self.canvas_ob   = _make_tab(self.tab_offbase, VIOLIN_MARGINS)
-        self.fig_ot,  self.ax_ot,  self.canvas_ot   = _make_tab(self.tab_offtr,   TRACE_MARGINS)
+    def _violin_widgets(self, row):
+        self._sep(row)
+        self._lbl(row, "Violin W")
+        self._entry(row, self.violin_w, 4, padx=(2, 2))
+        self._check(row, "Auto", self.violin_auto_w, padx=(0, 6))
+        self._lbl(row, "BW")
+        self._entry(row, self.violin_bw, 4, padx=(2, 2))
+        self._check(row, "Scott", self.violin_auto_bw, padx=(0, 6))
+        self._entry(row, self.min_spacing, 4, "Min spacing (in)")
+        self._check(row, "X labels", self.show_xlabel)
+
+    def _row_fit(self, ctrl, idx):
+        row = ttk.Frame(ctrl); row.pack(fill=tk.X, pady=(0, 2))
+        self._combo(row, self.param_var, FIT_PARAMS, 20, "Parameter:")
+        self._violin_widgets(row)
+        self._colour_widgets(row)
+        self._axes_row(ctrl, idx)
+
+    def _row_offbase(self, ctrl, idx):
+        row = ttk.Frame(ctrl); row.pack(fill=tk.X, pady=(0, 2))
+        self._lbl(row, "Source:", padx=(0, 2))
+        for txt, val in (("Bootstrap", "bootstrap"), ("Individual", "individual")):
+            ttk.Radiobutton(row, text=txt, variable=self.off_source, value=val,
+                            command=self.refresh).pack(side=tk.LEFT, padx=(0, 4))
+        self._violin_widgets(row)
+        self._colour_widgets(row)
+        self._axes_row(ctrl, idx)
+
+    def _make_tab(self, tab, idx, margins, default_w=10, default_h=6):
+        workspace_bg = "#ffffff"
+        bar = ttk.Frame(tab)
+        bar.pack(side=tk.BOTTOM, fill=tk.X)
+        send_f = ttk.Frame(bar)
+        send_f.pack(side=tk.RIGHT, padx=(4, 2))
+        ttk.Button(send_f, text="Send to Figure Arranger →",
+                   command=self._send_to_arranger,
+                   state="normal" if FT_OK else "disabled").pack(side=tk.RIGHT)
+        ttk.Button(send_f, text="Export data (XLSX/CSV)…",
+                   command=self._export_plot_data,
+                   state="normal" if FT_OK else "disabled").pack(side=tk.RIGHT, padx=(0, 4))
+        ttk.Button(send_f, text="Export figure (SVG/PDF/PNG)…",
+                   command=self._export_figure).pack(side=tk.RIGHT, padx=(0, 4))
+        lbl = ttk.Label(send_f, text="", foreground="gray", font=("", 8))
+        lbl.pack(side=tk.RIGHT, padx=(0, 6))
+        self._tab_send_lbls[idx] = lbl
+
+        workspace = tk.Canvas(tab, bg=workspace_bg, highlightthickness=0)
+        workspace.pack(fill=tk.BOTH, expand=True, side=tk.TOP)
+        fig = Figure(figsize=(default_w, default_h), facecolor="none")
+        ax = fig.add_subplot(111)
+        ax.set_facecolor("none")
+        fig.subplots_adjust(**margins)
+        mpl_canvas = FigureCanvasTkAgg(fig, master=workspace)
+        widget = mpl_canvas.get_tk_widget()
+        px_w, px_h = int(default_w * fig.dpi), int(default_h * fig.dpi)
+        widget.config(width=px_w, height=px_h, bg=workspace_bg)
+        win_id = workspace.create_window(0, 0, window=widget, anchor="nw")
+
+        def _center(event, ws=workspace, wid=win_id, fw=px_w, fh=px_h):
+            ws.coords(wid, max(0, (event.width - fw) // 2), max(0, (event.height - fh) // 2))
+        workspace.bind("<Configure>", _center)
+        NavigationToolbar2Tk(mpl_canvas, bar).pack(side=tk.LEFT)
+
+        self._fig_margins[fig] = margins
+        self._fig_canvas[fig] = mpl_canvas
+        self._fig_workspace[fig] = workspace
+        self._fig_win_id[fig] = win_id
+        ax.text(0.5, 0.5, "Open a folder to begin", ha="center", va="center",
+                fontsize=16, color="gray", transform=ax.transAxes)
+        return fig, ax, mpl_canvas
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Configure Groups & Display dialog
+    # Experiments
     # ─────────────────────────────────────────────────────────────────────────
-    def _open_configure(self):
-        if self._cfg_win is not None and self._cfg_win.winfo_exists():
-            self._cfg_win.lift(); self._cfg_win.focus_force(); return
-
-        win = tk.Toplevel(self.root)
-        win.title("Configure Groups & Display")
-        win.resizable(True, True)
-        win.geometry("420x720")
-        self._cfg_win = win
-        win.protocol("WM_DELETE_WINDOW", lambda: self._close_configure(win))
-
-        outer = ttk.Frame(win); outer.pack(fill=tk.BOTH, expand=True)
-        canvas = tk.Canvas(outer, highlightthickness=0)
-        vsb    = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=vsb.set)
-        vsb.pack(side=tk.RIGHT, fill=tk.Y)
-        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        inner  = ttk.Frame(canvas)
-        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>",
-                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>",
-                    lambda e: canvas.itemconfig(win_id, width=e.width))
-
-        # Mouse wheel — named functions so they survive the Destroy event
-        def _wheel(e):
-            try:
-                if not canvas.winfo_exists(): return
-                if   e.num == 4: canvas.yview_scroll(-1, "units")
-                elif e.num == 5: canvas.yview_scroll( 1, "units")
-                else:            canvas.yview_scroll(_wheel_units(e), "units")
-            except Exception:
-                pass
-
-        def _bind_wheel(_e=None):
-            if canvas.winfo_exists():
-                canvas.bind_all("<MouseWheel>", _wheel)
-                canvas.bind_all("<Button-4>",   _wheel)
-                canvas.bind_all("<Button-5>",   _wheel)
-
-        def _unbind_wheel(_e=None):
-            try:
-                canvas.unbind_all("<MouseWheel>")
-                canvas.unbind_all("<Button-4>")
-                canvas.unbind_all("<Button-5>")
-            except Exception:
-                pass
-
-        canvas.bind("<Enter>",  _bind_wheel)
-        canvas.bind("<Leave>",  _unbind_wheel)
-        win.bind("<Destroy>",   lambda _: _unbind_wheel())
-
-        p = inner
-
-        # ── Groups ────────────────────────────────────────────────────────
-        hdr = ttk.Frame(p); hdr.pack(fill=tk.X, padx=8, pady=(8, 2))
-        ttk.Label(hdr, text="Groups", font=("", 10, "bold")).pack(side=tk.LEFT)
-        ttk.Button(hdr, text="None", width=5,
-                   command=lambda: self._select_all_groups(False)).pack(side=tk.RIGHT)
-        ttk.Button(hdr, text="All",  width=4,
-                   command=lambda: self._select_all_groups(True)).pack(side=tk.RIGHT, padx=(0, 2))
-        ttk.Label(p, text="  \u2611 = visible   \u25a0 = colour",
-                  font=("", 8), foreground="gray").pack(anchor="w", padx=8)
-        self._cfg_group_frame = ttk.Frame(p)
-        self._cfg_group_frame.pack(fill=tk.X, padx=8, pady=(2, 6))
-        self._rebuild_cfg_groups()
-        ttk.Separator(p, orient="horizontal").pack(fill=tk.X, padx=8, pady=4)
-
-        # ── Set all groups (bulk apply) ───────────────────────────────────
-        of = ttk.LabelFrame(p, text="Set all groups:", padding=6)
-        of.pack(fill=tk.X, padx=8, pady=(0, 6))
-        ttk.Label(of, text="Applies selected display options to every group at once.",
-                  font=("", 7), foreground="gray", wraplength=340).pack(anchor="w", pady=(0, 4))
-
-        def _apply_all():
-            rm = self.show_raw_mean.get()
-            rs = self.show_raw_sem.get()
-            fl = self.show_overlay.get()
-            fc = self.show_overlay_ci.get()
-            for gc in self.groups.values():
-                gc.show_raw_mean = rm
-                gc.show_raw_sem  = rs and rm
-                gc.show_fit_line = fl
-                gc.show_fit_ci   = fc and fl
-            # sync BooleanVars to reflect forced-off children
-            self.show_raw_sem.set(rs and rm)
-            self.show_overlay_ci.set(fc and fl)
-            self._rebuild_cfg_groups()
-            self._update_trace_toggle_states()
-            self.refresh()
-
-        row_g = ttk.Frame(of); row_g.pack(fill=tk.X)
-        ttk.Checkbutton(row_g, text="trace",
-                        variable=self.show_raw_mean).pack(side=tk.LEFT)
-        ttk.Checkbutton(row_g, text="SEM",
-                        variable=self.show_raw_sem).pack(side=tk.LEFT, padx=(4, 0))
-        ttk.Separator(row_g, orient="vertical").pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=2)
-        ttk.Checkbutton(row_g, text="model",
-                        variable=self.show_overlay).pack(side=tk.LEFT)
-        ttk.Checkbutton(row_g, text="fit±",
-                        variable=self.show_overlay_ci).pack(side=tk.LEFT, padx=(4, 0))
-        ttk.Button(of, text="Apply to all groups", command=_apply_all).pack(
-            fill=tk.X, pady=(6, 0))
-
-        # ── Model fit CI/SEM mode (global) ────────────────────────────────
-        mf = ttk.LabelFrame(p, text="Model fit ribbon mode  (global)", padding=6)
-        mf.pack(fill=tk.X, padx=8, pady=(0, 6))
-        ttk.Radiobutton(mf, text="95% CI  (2.5–97.5 pct of fit curves)",
-                        variable=self.overlay_ci_mode, value="ci",
-                        command=self.refresh).pack(anchor="w")
-        ttk.Radiobutton(mf, text="SEM  (std / √N of fit curves)",
-                        variable=self.overlay_ci_mode, value="sem",
-                        command=self.refresh).pack(anchor="w")
-        ttk.Label(mf, text="(applies to all groups with fit± enabled)",
-                  font=("", 7), foreground="gray").pack(anchor="w")
-        ttk.Separator(p, orient="horizontal").pack(fill=tk.X, padx=8, pady=4)
-
-        # ── Violin options ────────────────────────────────────────────────
-        vf = ttk.LabelFrame(p, text="Violin options", padding=6)
-        vf.pack(fill=tk.X, padx=8, pady=(0, 6))
-
-        ttk.Label(vf, text="Parameter  (Fit Parameters tab):").pack(anchor="w")
-        param_cb = ttk.Combobox(vf, textvariable=self.param_var, state="readonly",
-                                values=["y_initial", "y_final", "A", "B", "M",
-                                        "r_squared", "food_detection_score",
-                                        "food_encounter_score"])
-        param_cb.pack(fill=tk.X, pady=(0, 6))
-        param_cb.bind("<<ComboboxSelected>>", lambda _: self.refresh())
-
-        ttk.Label(vf, text="Violin width:").pack(anchor="w")
-        ttk.Checkbutton(vf, text="Auto", variable=self.violin_auto_w,
-                        command=self.refresh).pack(anchor="w")
-        row = ttk.Frame(vf); row.pack(fill=tk.X)
-        ttk.Label(row, text="Scale (0.1\u20131.0)").pack(side=tk.LEFT)
-        ve = ttk.Entry(row, textvariable=self.violin_w, width=6)
-        ve.pack(side=tk.LEFT, padx=2)
-        for ev in ("<KeyRelease>", "<FocusOut>", "<Return>"):
-            ve.bind(ev, lambda _: self.refresh())
-
-        ttk.Label(vf, text="KDE bandwidth:", font=("", 8)).pack(anchor="w", pady=(6, 0))
-        ttk.Checkbutton(vf, text="Auto (Scott's rule)", variable=self.violin_auto_bw,
-                        command=self.refresh).pack(anchor="w")
-        row = ttk.Frame(vf); row.pack(fill=tk.X)
-        ttk.Label(row, text="BW").pack(side=tk.LEFT)
-        bwe = ttk.Entry(row, textvariable=self.violin_bw, width=6)
-        bwe.pack(side=tk.LEFT, padx=2)
-        ttk.Label(row, text="(0.2 tight \u2013 0.6 smooth)").pack(side=tk.LEFT)
-        for ev in ("<KeyRelease>", "<FocusOut>", "<Return>"):
-            bwe.bind(ev, lambda _: self.refresh())
-
-        ttk.Label(vf, text="Min spacing (in/violin):", font=("", 8)).pack(anchor="w", pady=(6, 0))
-        row = ttk.Frame(vf); row.pack(fill=tk.X)
-        mse = ttk.Entry(row, textvariable=self.min_spacing, width=6)
-        mse.pack(side=tk.LEFT, padx=2)
-        ttk.Label(row, text="(figure expands only if crowded)").pack(side=tk.LEFT)
-        for ev in ("<KeyRelease>", "<FocusOut>", "<Return>"):
-            mse.bind(ev, lambda _: self.refresh())
-        ttk.Separator(p, orient="horizontal").pack(fill=tk.X, padx=8, pady=4)
-
-        # ── OFF baseline source ───────────────────────────────────────────
-        ob = ttk.LabelFrame(p, text="OFF baseline source", padding=6)
-        ob.pack(fill=tk.X, padx=8, pady=(0, 6))
-        ttk.Radiobutton(ob, text="Bootstrap",  variable=self.off_source,
-                        value="bootstrap",  command=self.refresh).pack(anchor="w")
-        ttk.Radiobutton(ob, text="Individual", variable=self.off_source,
-                        value="individual", command=self.refresh).pack(anchor="w")
-        ttk.Separator(p, orient="horizontal").pack(fill=tk.X, padx=8, pady=4)
-
-        # ── Trace ribbon smoothing ────────────────────────────────────────
-        sf = ttk.LabelFrame(p, text="Trace ribbon smoothing", padding=6)
-        sf.pack(fill=tk.X, padx=8, pady=(0, 6))
-        row = ttk.Frame(sf); row.pack(fill=tk.X)
-        ttk.Label(row, text="Gaussian \u03c3:", font=("", 9)).pack(side=tk.LEFT)
-        sm_e = ttk.Entry(row, textvariable=self.smooth_sigma, width=5)
-        sm_e.pack(side=tk.LEFT, padx=4)
-        ttk.Label(row, text="(0 = off, 1\u20133 = subtle, 5+ = heavy)",
-                  font=("", 7), foreground="gray").pack(side=tk.LEFT)
-        for ev in ("<KeyRelease>", "<FocusOut>", "<Return>"):
-            sm_e.bind(ev, lambda _: self._on_smooth_change())
-        ttk.Separator(p, orient="horizontal").pack(fill=tk.X, padx=8, pady=4)
-
-        # ── Tick Spacing ──────────────────────────────────────────────────
-        # Blank or 0 = matplotlib auto.  Positive number = use that step/decimals.
-        tf = ttk.LabelFrame(p, text="Tick Spacing  (per tab)", padding=6)
-        tf.pack(fill=tk.X, padx=8, pady=(0, 6))
-        for col, lbl in enumerate(["Tab", "Y step", "X step", "Y decimals"]):
-            ttk.Label(tf, text=lbl, font=("", 8, "bold"),
-                      width=16 if col == 0 else 8).grid(
-                row=0, column=col, sticky="w", padx=(0 if col == 0 else 4, 0))
-        ttk.Label(tf, text="(blank = auto)", font=("", 7),
-                  foreground="gray").grid(row=0, column=4, sticky="w", padx=4)
-
-        for i, tab_name in enumerate(self._TAB_NAMES):
-            r = i + 1
-            ttk.Label(tf, text=tab_name, font=("", 8), foreground="gray",
-                      width=16).grid(row=r, column=0, sticky="w", pady=2)
-            ys_e = ttk.Entry(tf, textvariable=self.ytick_step[i], width=7)
-            ys_e.grid(row=r, column=1, padx=4)
-            for ev in ("<KeyRelease>", "<FocusOut>", "<Return>"):
-                ys_e.bind(ev, lambda _: self.refresh())
-            xs_e = ttk.Entry(tf, textvariable=self.xtick_step[i], width=7)
-            xs_e.grid(row=r, column=2, padx=4)
-            for ev in ("<KeyRelease>", "<FocusOut>", "<Return>"):
-                xs_e.bind(ev, lambda _: self.refresh())
-            yn_e = ttk.Entry(tf, textvariable=self.ydecimal_n[i], width=4)
-            yn_e.grid(row=r, column=3, padx=4)
-            for ev in ("<KeyRelease>", "<FocusOut>", "<Return>"):
-                yn_e.bind(ev, lambda _: self.refresh())
-        ttk.Separator(p, orient="horizontal").pack(fill=tk.X, padx=8, pady=4)
-
-        # ── Labels & Fonts ────────────────────────────────────────────────
-        lf = ttk.LabelFrame(p, text="Labels & Fonts", padding=6)
-        lf.pack(fill=tk.X, padx=8, pady=(0, 6))
-        ttk.Label(lf, text="Plot titles  (blank = auto):", font=("", 8, "bold")).pack(anchor="w")
-        tab_default_titles = ["Encounter-centred speed", "Fit parameters",
-                              "OFF-food baseline speed", "OFF-food traces"]
-        for i, (var, _dflt) in enumerate(zip(self.tab_titles, tab_default_titles)):
-            row = ttk.Frame(lf); row.pack(fill=tk.X, pady=1)
-            ttk.Label(row, text=f"{self._TAB_NAMES[i]}:", width=18,
-                      font=("", 8), foreground="gray").pack(side=tk.LEFT)
-            e = ttk.Entry(row, textvariable=var)
-            e.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 0))
-            for ev in ("<KeyRelease>", "<FocusOut>", "<Return>"):
-                e.bind(ev, lambda _: self.refresh())
-
-        ttk.Separator(lf, orient="horizontal").pack(fill=tk.X, pady=(6, 4))
-        ttk.Label(lf, text="Font sizes:", font=("", 8, "bold")).pack(anchor="w")
-        ttk.Checkbutton(lf, text="Auto-scale with figure height",
-                        variable=self.font_auto,
-                        command=self.refresh).pack(anchor="w")
-        ttk.Label(lf, text="(title \u2248 h\u00d72.1 \u2022 axis label \u2248 h\u00d71.8 \u2022 tick \u2248 h\u00d71.5)",
-                  font=("", 7), foreground="gray").pack(anchor="w")
-        fsz = ttk.Frame(lf); fsz.pack(fill=tk.X, pady=(4, 0))
-        for col, (lbl, var) in enumerate([("Title", self.font_title_sz),
-                                           ("Axis lbl", self.font_label_sz),
-                                           ("Tick", self.font_tick_sz)]):
-            ttk.Label(fsz, text=lbl, font=("", 8)).grid(row=0, column=col*2, padx=(4, 0), sticky="w")
-            e = ttk.Entry(fsz, textvariable=var, width=4)
-            e.grid(row=0, column=col*2+1, padx=(2, 4))
-            for ev in ("<KeyRelease>", "<FocusOut>", "<Return>"):
-                e.bind(ev, lambda _: self.refresh())
-
-        ttk.Button(p, text="Close",
-                   command=lambda: self._close_configure(win)).pack(pady=(0, 10))
-
-    def _close_configure(self, win):
-        win.destroy()
-        self._cfg_win = None
-
-    def _update_trace_toggle_states(self):
-        """No-op: per-group dependency is handled inline in _rebuild_cfg_groups.
-        Kept so any existing calls don't break."""
-        pass
-
-    def _rebuild_cfg_groups(self):
-        if not hasattr(self, "_cfg_group_frame"):
+    def open_folder(self, add: bool = False):
+        d = filedialog.askdirectory(
+            title="Add a folder of experiments" if add else
+                  "Open a folder (every food bootstrap output folder inside it is an experiment)")
+        if not d:
             return
-        for w in self._cfg_group_frame.winfo_children():
-            w.destroy()
-        self._cfg_group_vars    = {}
-        self._cfg_group_btns    = {}
-        self._cfg_display_vars  = {}
-        for sex in FIXED_SEX_ORDER:
-            for genotype in FIXED_GENOTYPE_ORDER:
-                for trt in FIXED_TREATMENT_ORDER:
-                    key = (sex, genotype, trt)
-                    if key not in self.groups:
-                        continue
-                    gc  = self.groups[key]
-                    var = tk.BooleanVar(value=gc.visible)
-                    self._cfg_group_vars[key] = var
+        root = Path(d).resolve()
+        self.root.config(cursor="watch"); self.root.update_idletasks()
+        try:
+            found = discover_experiments(root)
+        finally:
+            self.root.config(cursor="")
+        if not found:
+            messagebox.showerror("No experiments found",
+                                 f"No Richards output CSVs (fit parameters, windowed speed, "
+                                 f"OFF-food baselines) in\n{root}\nor its subfolders.")
+            return
+        if not add:
+            self.experiments.clear()
+            self._plot_export.clear()
+        have = {e.path.resolve() for e in self.experiments.values()}
+        new = []
+        for p, src in found:
+            if p.resolve() in have:
+                continue
+            rel = p.relative_to(root) if p.is_relative_to(root) else Path(p.name)
+            if str(rel) == ".":
+                name = (f"{root.parent.name}/{root.name}" if root.name in KNOWN_SUBDIRS
+                        else root.name)
+            else:
+                name = rel.as_posix()
+            base, k = name, 2
+            while name in self.experiments:
+                name = f"{base} ({k})"; k += 1
+            self.experiments[name] = Experiment(name, p, files=src)
+            new.append(name)
+        self._update_exp_lists()
+        if new:
+            first = new[0]
+            if not add or not self.global_exp_var.get():
+                self.global_exp_var.set(first)
+                for v in self.tab_exp:
+                    v.set(first)
+            self._exp(first)
+        self.refresh()
+        self._set_status(f"{len(new)} experiment(s) {'added' if add else 'found'} in {root} "
+                         f"— {len(self.experiments)} open.")
 
-                    # ── top row: visibility + colour ──────────────────────
-                    row = ttk.Frame(self._cfg_group_frame)
-                    row.pack(fill=tk.X, pady=(2, 0))
+    def _exp(self, name: str) -> Optional[Experiment]:
+        """The experiment, loaded on first use (then cached)."""
+        e = self.experiments.get(name)
+        if e is None or e.loaded or e.error:
+            return e if (e is not None and e.loaded) else None
+        self.root.config(cursor="watch"); self.root.update_idletasks()
+        try:
+            for kind, fp in e.files.items():
+                df = pd.read_csv(fp)
+                e.data[kind] = df
+                self._populate_groups(df)
+            e.loaded = True
+        except Exception as ex:
+            e.error = str(ex)
+            messagebox.showerror("Load failed", f"{name}\n\n{ex}")
+        finally:
+            self.root.config(cursor="")
+        return e if e.loaded else None
 
-                    def _toggle(k=key, v=var):
-                        self.groups[k].visible = v.get()
-                        self.refresh()
+    def _on_traces(self, e: Experiment):
+        """Encounter traces: original (per animal) if present, else bootstrap."""
+        if "original_traces" in e.data:
+            return e.data["original_traces"], "original_traces"
+        if "bootstrap_traces" in e.data:
+            return e.data["bootstrap_traces"], "bootstrap_traces"
+        return None, None
 
-                    ttk.Checkbutton(row, text=gc.label, variable=var,
-                                    command=_toggle).pack(side=tk.LEFT, fill=tk.X, expand=True)
-                    btn = tk.Button(row, bg=gc.color, width=3, relief="raised",
-                                    command=lambda k=key: self._pick_color(k))
-                    btn.pack(side=tk.RIGHT, padx=(2, 0))
-                    self._cfg_group_btns[key] = btn
+    def _stats(self, e: Experiment, which: str) -> Dict:
+        sigma = self._get_smooth_sigma()
+        cache = e.on_cache if which == "on" else e.off_cache
+        if sigma not in cache:
+            df = self._on_traces(e)[0] if which == "on" else e.data.get("off_traces")
+            self.root.config(cursor="watch"); self.root.update_idletasks()
+            try:
+                cache[sigma] = compute_trace_stats(df, smooth_sigma=sigma) if df is not None else {}
+            finally:
+                self.root.config(cursor="")
+        return cache[sigma]
 
-                    # ── sub-row: per-group display toggles ────────────────
-                    sub = ttk.Frame(self._cfg_group_frame)
-                    sub.pack(fill=tk.X, padx=(18, 0), pady=(0, 2))
+    def _overlay(self, e: Experiment) -> Dict:
+        if e.overlay_cache is None:
+            e.overlay_cache = build_overlay_cache(e.data.get("fit_params"), self._overlay_t)
+        return e.overlay_cache
 
-                    dv = {
-                        "show_raw_mean": tk.BooleanVar(value=gc.show_raw_mean),
-                        "show_raw_sem":  tk.BooleanVar(value=gc.show_raw_sem),
-                        "show_fit_line": tk.BooleanVar(value=gc.show_fit_line),
-                        "show_fit_ci":   tk.BooleanVar(value=gc.show_fit_ci),
-                    }
-                    self._cfg_display_vars[key] = dv
+    def _tab_experiment(self, idx: int) -> Optional[Experiment]:
+        return self._exp(self.tab_exp[idx].get())
 
-                    # Forward-declare sem_cb and ci_cb so commands can ref them
-                    sem_cb_holder = [None]
-                    ci_cb_holder  = [None]
+    def _update_exp_lists(self):
+        names = list(self.experiments)
+        self.global_exp_cb.configure(values=names)
+        for cb in self._tab_exp_cbs.values():
+            cb.configure(values=names)
 
-                    def _on_raw_mean(k=key, v=dv):
-                        val = v["show_raw_mean"].get()
-                        self.groups[k].show_raw_mean = val
-                        if not val:
-                            v["show_raw_sem"].set(False)
-                            self.groups[k].show_raw_sem = False
-                        if sem_cb_holder[0]:
-                            sem_cb_holder[0].config(
-                                state="normal" if val else "disabled")
-                        self.refresh()
-
-                    def _on_raw_sem(k=key, v=dv):
-                        self.groups[k].show_raw_sem = v["show_raw_sem"].get()
-                        self.refresh()
-
-                    def _on_fit_line(k=key, v=dv):
-                        val = v["show_fit_line"].get()
-                        self.groups[k].show_fit_line = val
-                        if not val:
-                            v["show_fit_ci"].set(False)
-                            self.groups[k].show_fit_ci = False
-                        if ci_cb_holder[0]:
-                            ci_cb_holder[0].config(
-                                state="normal" if val else "disabled")
-                        self.refresh()
-
-                    def _on_fit_ci(k=key, v=dv):
-                        self.groups[k].show_fit_ci = v["show_fit_ci"].get()
-                        self.refresh()
-
-                    ttk.Checkbutton(sub, text="trace",
-                                    variable=dv["show_raw_mean"],
-                                    command=_on_raw_mean).pack(side=tk.LEFT)
-
-                    sem_cb = ttk.Checkbutton(sub, text="SEM",
-                                             variable=dv["show_raw_sem"],
-                                             command=_on_raw_sem,
-                                             state="normal" if gc.show_raw_mean else "disabled")
-                    sem_cb.pack(side=tk.LEFT, padx=(4, 0))
-                    sem_cb_holder[0] = sem_cb
-
-                    ttk.Separator(sub, orient="vertical").pack(
-                        side=tk.LEFT, fill=tk.Y, padx=6, pady=2)
-
-                    ttk.Checkbutton(sub, text="model",
-                                    variable=dv["show_fit_line"],
-                                    command=_on_fit_line).pack(side=tk.LEFT)
-
-                    ci_cb = ttk.Checkbutton(sub, text="fit±",
-                                            variable=dv["show_fit_ci"],
-                                            command=_on_fit_ci,
-                                            state="normal" if gc.show_fit_line else "disabled")
-                    ci_cb.pack(side=tk.LEFT, padx=(4, 0))
-                    ci_cb_holder[0] = ci_cb
-
-                    ttk.Separator(self._cfg_group_frame,
-                                  orient="horizontal").pack(fill=tk.X, pady=(2, 0))
-
-    def _pick_color(self, key):
-        gc     = self.groups[key]
-        chosen = _ask_color(self.root, initial_color=gc.color,
-                            title=f"Colour \u2014 {gc.label}")
-        if chosen:
-            gc.color = chosen
-            if key in self._cfg_group_btns:
-                self._cfg_group_btns[key].configure(bg=gc.color)
-            self.refresh()
-
-    def _select_all_groups(self, state: bool):
-        for key, gc in self.groups.items():
-            gc.visible = state
-            if key in self._cfg_group_vars:
-                self._cfg_group_vars[key].set(state)
+    def _on_global_exp(self):
+        for v in self.tab_exp:
+            v.set(self.global_exp_var.get())
         self.refresh()
 
+    def _set_status(self, extra: str = ""):
+        idx = self._active_idx()
+        name = self.tab_exp[idx].get() if idx < len(TAB_NAMES) else self.global_exp_var.get()
+        e = self.experiments.get(name)
+        if e is None:
+            txt = extra or ("Open a folder: every food bootstrap output folder inside it "
+                            "becomes an experiment.")
+        elif e.error:
+            txt = f"{name}: failed to load — {e.error}"
+        else:
+            have = " · ".join(f"{KIND_LABELS[k]} {'✓' if k in e.files else '✗'}" for k in DATA_KINDS)
+            txt = f"{len(self.experiments)} experiment(s) · {name}: {have} — {e.path}"
+            if extra:
+                txt = extra + "   " + txt
+        self.exp_status.configure(text=txt, foreground="black" if e else "gray")
+
+    # Figure Arranger host interface ----------------------------------------
+    def experiment_names(self) -> List[str]:
+        return list(self.experiments)
+
+    def current_experiment(self) -> str:
+        idx = self._active_idx()
+        return self.tab_exp[idx].get() if idx < len(TAB_NAMES) else self.global_exp_var.get()
+
+    @staticmethod
+    def export_dpi() -> int:
+        return 300
+
     # ─────────────────────────────────────────────────────────────────────────
-    # Group registry
+    # Groups: registry, order, visibility, colours, lines
     # ─────────────────────────────────────────────────────────────────────────
     def _populate_groups(self, df: pd.DataFrame):
-        needed = {"sex", "strain_genotype", "treatment"}
-        if not needed.issubset(df.columns):
+        if not {"sex", "strain_genotype", "treatment"}.issubset(df.columns):
             return
-        changed = False
         for _, row in df[["sex", "strain_genotype", "treatment"]].drop_duplicates().iterrows():
-            sex, gen, trt = str(row["sex"]), str(row["strain_genotype"]), str(row["treatment"])
-            key = (sex, gen, trt)
+            key = (str(row["sex"]), str(row["strain_genotype"]), str(row["treatment"]))
             if key not in self.groups:
                 idx = len(self.groups) % len(DEFAULT_PALETTE)
                 self.groups[key] = GroupConfig(
-                    sex=sex, genotype=gen, treatment=trt,
-                    visible=True, color=DEFAULT_PALETTE[idx],
+                    *key, visible=True, color=DEFAULT_PALETTE[idx],
                     show_raw_mean=self.show_raw_mean.get(),
-                    show_raw_sem =self.show_raw_sem.get(),
+                    show_raw_sem=self.show_raw_sem.get(),
                     show_fit_line=self.show_overlay.get(),
-                    show_fit_ci  =self.show_overlay_ci.get(),
-                )
-                changed = True
-        if changed:
-            self._rebuild_cfg_groups()
+                    show_fit_ci=self.show_overlay_ci.get())
+        self._update_filter_lists()
 
-    def _visible_groups(self) -> List[GroupConfig]:
+    def _present_keys(self) -> List[Tuple]:
+        keys = set()
+        for e in self.experiments.values():
+            for df in e.data.values():
+                if {"sex", "strain_genotype", "treatment"}.issubset(df.columns):
+                    keys.update(tuple(map(str, k)) for k in
+                                df[["sex", "strain_genotype", "treatment"]].drop_duplicates().values)
+        return [k for k in self.groups if k in keys]
+
+    @staticmethod
+    def _sex_i(s):
+        return FIXED_SEX_ORDER.index(s) if s in FIXED_SEX_ORDER else len(FIXED_SEX_ORDER)
+
+    @staticmethod
+    def _trt_k(t):
+        return (FIXED_TREATMENT_ORDER.index(t) if t in FIXED_TREATMENT_ORDER
+                else len(FIXED_TREATMENT_ORDER), t.lower())
+
+    @staticmethod
+    def _geno_k(g):
+        return (FIXED_GENOTYPE_ORDER.index(g) if g in FIXED_GENOTYPE_ORDER
+                else len(FIXED_GENOTYPE_ORDER), g.lower())
+
+    def _preset_sorted(self, keys, preset=None):
+        p = preset or self.order_var.get()
+        if p.startswith("Sex › Treatment"):
+            f = lambda k: (self._sex_i(k[0]), self._trt_k(k[2]), self._geno_k(k[1]))
+        elif p.startswith("Treatment"):
+            f = lambda k: (self._trt_k(k[2]), self._sex_i(k[0]), self._geno_k(k[1]))
+        elif p.startswith("Genotype"):
+            f = lambda k: (self._geno_k(k[1]), self._sex_i(k[0]), self._trt_k(k[2]))
+        else:      # v5 order: sex › genotype › treatment
+            f = lambda k: (self._sex_i(k[0]), self._geno_k(k[1]), self._trt_k(k[2]))
+        return sorted(keys, key=f)
+
+    def _ordered_keys(self) -> List[Tuple]:
+        keys = self._present_keys()
+        if self.order_var.get() == "Custom" and self.custom_order:
+            first = [k for k in self.custom_order if k in keys]
+            rest = self._preset_sorted([k for k in keys if k not in first], ORDER_PRESETS[0])
+            return first + rest
+        return self._preset_sorted(keys)
+
+    def _visible_groups(self, idx: int) -> List[GroupConfig]:
+        sx, gn, tr = self.tab_sex[idx].get(), self.tab_geno[idx].get(), self.tab_trt[idx].get()
         out = []
-        for sex in FIXED_SEX_ORDER:
-            for genotype in FIXED_GENOTYPE_ORDER:
-                for trt in FIXED_TREATMENT_ORDER:
-                    key = (sex, genotype, trt)
-                    if key in self.groups and self.groups[key].visible:
-                        out.append(self.groups[key])
+        for k in self._ordered_keys():
+            gc = self.groups[k]
+            if not gc.visible:
+                continue
+            if (sx != "All" and gc.sex != sx) or (gn != "All" and gc.genotype != gn) \
+                    or (tr != "All" and gc.treatment != tr):
+                continue
+            out.append(gc)
         return out
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # CSV classification & loading
-    # ─────────────────────────────────────────────────────────────────────────
-    def _classify(self, df, filepath):
-        cols  = set(df.columns)
-        fname = filepath.lower()
-        if {"y_initial", "y_final", "B", "M", "r_squared", "bootstrap_replicate"}.issubset(cols):
-            return "fit_params"
-        if {"time_rel", "speed", "treatment", "sex", "strain_genotype"}.issubset(cols):
-            if "off" in fname and any(k in fname for k in ("window", "trace", "windowed")):
-                return "off_traces"
-            if {"assay_num", "track_num"}.issubset(cols):
-                return "original_traces"
-            if "bootstrap_replicate" in cols:
-                return "bootstrap_traces"
-            if "original" in fname:
-                return "original_traces"
-            return "bootstrap_traces"
-        if {"baseline_speed", "treatment", "sex", "strain_genotype"}.issubset(cols):
-            if "bootstrap_replicate" in cols or "sample_size" in cols:
-                return "off_baseline_boot"
-            if {"assay_num", "track_num"}.issubset(cols):
-                return "off_baseline_ind"
-            return "off_baseline_boot" if "bootstrap" in fname else "off_baseline_ind"
-        return None
+    def _update_filter_lists(self):
+        keys = self._present_keys()
+        sexes = sorted({k[0] for k in keys}, key=self._sex_i)
+        genos = sorted({k[1] for k in keys}, key=self._geno_k)
+        trts = sorted({k[2] for k in keys}, key=self._trt_k)
+        for cbs, vals in ((self._sex_cbs, sexes), (self._geno_cbs, genos), (self._trt_cbs, trts)):
+            for cb in cbs.values():
+                cb.configure(values=["All"] + vals)
 
-    def load_csvs(self):
-        files = filedialog.askopenfilenames(
-            title="Select Richards output CSVs",
-            filetypes=[("CSV", "*.csv"), ("All files", "*.*")])
-        if not files:
+    def _on_order_preset(self):
+        if self.order_var.get() == "Custom" and not self.custom_order:
+            self.custom_order = self._preset_sorted(self._present_keys(), ORDER_PRESETS[0])
+        self._refresh_arrange()
+        self.refresh()
+
+    def _gcolor(self, gc: GroupConfig) -> str:
+        if gc.override:
+            return gc.override
+        mode = self.color_mode.get()
+        keys = self._present_keys()
+        if mode.startswith("Sex"):
+            base = HERM_COLOR if gc.sex.lower().startswith("h") else \
+                MALE_COLOR if gc.sex.lower().startswith("m") else "#888888"
+            trts = sorted({k[2] for k in keys}, key=self._trt_k)
+            ti = trts.index(gc.treatment) if gc.treatment in trts else 0
+            return tint(base, _SEX_TREAT_TINT[min(ti, len(_SEX_TREAT_TINT) - 1)])
+        if mode == "Treatment":
+            trts = sorted({k[2] for k in keys}, key=self._trt_k)
+            i = trts.index(gc.treatment) if gc.treatment in trts else 0
+            return CATEGORY_PALETTE[i % len(CATEGORY_PALETTE)]
+        if mode == "Genotype":
+            genos = sorted({k[1] for k in keys}, key=self._geno_k)
+            i = genos.index(gc.genotype) if gc.genotype in genos else 0
+            return CATEGORY_PALETTE[i % len(CATEGORY_PALETTE)]
+        return gc.color
+
+    def _on_color_mode(self):
+        self._refresh_colors_dialog()
+        self.refresh()
+
+    def _apply_lines_all(self):
+        """The 'Lines (all groups)' checkboxes: set every group (v5 'Apply to
+        all groups'); SEM needs Trace and Fit band needs Model fit."""
+        rm, rs = self.show_raw_mean.get(), self.show_raw_sem.get()
+        fl, fc = self.show_overlay.get(), self.show_overlay_ci.get()
+        for gc in self.groups.values():
+            gc.show_raw_mean = rm
+            gc.show_raw_sem = rs and rm
+            gc.show_fit_line = fl
+            gc.show_fit_ci = fc and fl
+        self.show_raw_sem.set(rs and rm)
+        self.show_overlay_ci.set(fc and fl)
+        self._refresh_lines()
+        self.refresh()
+
+    # Colours… dialog ---------------------------------------------------------
+    def _open_colors(self):
+        win = self._colors_win
+        if win is not None and win.winfo_exists():
+            win.lift(); win.focus_force(); self._refresh_colors_dialog()
             return
-        loaded = []
-        for fp in files:
-            try:
-                df = pd.read_csv(fp)
-            except Exception as e:
-                messagebox.showerror("Load error", f"Could not read:\n{fp}\n\n{e}")
-                continue
-            kind = self._classify(df, fp)
-            if kind is None:
-                messagebox.showwarning("Unrecognized",
-                    f"Could not classify CSV (unexpected columns):\n{fp}")
-                continue
-            if kind == "original_traces":
-                self.data.original_traces = df; self._populate_groups(df)
-                loaded.append("Original animal traces")
-            elif kind == "bootstrap_traces":
-                self.data.bootstrap_traces = df; self._populate_groups(df)
-                loaded.append("Bootstrap traces")
-            elif kind == "fit_params":
-                self.data.fit_params = df; self._populate_groups(df)
-                loaded.append("Fit parameters")
-            elif kind == "off_baseline_boot":
-                self.data.off_baseline_boot = df; self._populate_groups(df)
-                loaded.append("OFF baseline \u2014 bootstrap")
-            elif kind == "off_baseline_ind":
-                self.data.off_baseline_ind = df; self._populate_groups(df)
-                loaded.append("OFF baseline \u2014 individual")
-            elif kind == "off_traces":
-                self.data.off_traces = df; self._populate_groups(df)
-                loaded.append("OFF traces")
+        win = tk.Toplevel(self.root)
+        win.title("Colours")
+        win.resizable(False, True)
+        self._colors_win = win
+        cv = tk.Canvas(win, highlightthickness=0, width=420, height=420)
+        sb = ttk.Scrollbar(win, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._colors_body = ttk.Frame(cv, padding=10)
+        cv.create_window((0, 0), window=self._colors_body, anchor="nw")
 
-        if loaded:
-            self._rebuild_caches()
+        def _fit(_e=None):
+            cv.configure(scrollregion=cv.bbox("all"))
+            cv.configure(width=self._colors_body.winfo_reqwidth(),
+                         height=min(self._colors_body.winfo_reqheight(), 560))
+        self._colors_body.bind("<Configure>", _fit)
+        self._bind_wheel(cv)
+        self._refresh_colors_dialog()
 
-        self._update_status()
+    def _refresh_colors_dialog(self):
+        win = self._colors_win
+        if win is None or not win.winfo_exists():
+            return
+        body = self._colors_body
+        for w in body.winfo_children():
+            w.destroy()
+        idx = self._active_idx()
+        groups = self._visible_groups(idx) if idx < len(TAB_NAMES) else \
+            [self.groups[k] for k in self._ordered_keys()]
+        where = TAB_NAMES[idx] if idx < len(TAB_NAMES) else "all groups"
+        ttk.Label(body, text=f"Colours — {where}", font=("", 10, "bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(body, text=f"Default = Colour by ({self.color_mode.get()}). "
+                             "A choice here applies on every tab.",
+                  foreground="gray", font=("", 8)).grid(row=1, column=0, columnspan=3,
+                                                        sticky="w", pady=(0, 6))
+        if not groups:
+            ttk.Label(body, text="Nothing plotted yet.", foreground="gray").grid(
+                row=2, column=0, columnspan=3, sticky="w")
+        names = ["Default"] + list(NAMED_COLORS) + ["Custom…"]
+        for r, gc in enumerate(groups, start=2):
+            cur = self._gcolor(gc)
+            ttk.Label(body, text=gc.label).grid(row=r, column=0, sticky="w", padx=(0, 10), pady=2)
+            tk.Label(body, bg=cur, width=3, relief="raised", bd=1).grid(row=r, column=1, padx=(0, 6))
+            v = tk.StringVar(value="Default" if gc.override is None else _color_name(cur))
+            cb = ttk.Combobox(body, textvariable=v, values=names, state="readonly", width=16)
+            cb.grid(row=r, column=2, sticky="w", pady=2)
+            cb.bind("<<ComboboxSelected>>", lambda _e, g=gc, vv=v: self._on_color_choice(g, vv))
+        btns = ttk.Frame(body)
+        btns.grid(row=len(groups) + 2, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Reset these",
+                   command=lambda: self._reset_colors(groups)).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side=tk.LEFT)
+
+    def _on_color_choice(self, gc: GroupConfig, var: tk.StringVar):
+        choice = var.get()
+        if choice == "Default":
+            gc.override = None
+        elif choice.startswith("Custom"):
+            c = _ask_color(self.root, initial_color=self._gcolor(gc), title=f"Colour — {gc.label}")
+            if not c:
+                self._refresh_colors_dialog()
+                return
+            gc.override = c
+        elif choice in NAMED_COLORS:
+            gc.override = NAMED_COLORS[choice]
+        self._refresh_colors_dialog()
         self.refresh()
-        # Show messagebox AFTER refresh so it doesn't block the first layout pass
-        if loaded:
-            messagebox.showinfo("Loaded",
-                                "Loaded:\n" + "\n".join(f"  \u2022 {x}" for x in loaded))
 
-    def _get_smooth_sigma(self) -> float:
-        try:    return max(0.0, float(self.smooth_sigma.get()))
-        except: return 0.0
-
-    def _on_smooth_change(self):
-        self._rebuild_caches()
+    def _reset_colors(self, groups):
+        for gc in groups:
+            gc.override = None
+        self._refresh_colors_dialog()
         self.refresh()
 
-    def _rebuild_caches(self):
-        sigma = self._get_smooth_sigma()
-        on_df = (self.data.original_traces
-                 if self.data.original_traces is not None
-                 else self.data.bootstrap_traces)
-        self._on_cache      = compute_trace_stats(on_df, smooth_sigma=sigma) if on_df is not None else {}
-        self._off_cache     = compute_trace_stats(self.data.off_traces, smooth_sigma=sigma) if self.data.off_traces is not None else {}
-        self._overlay_cache = build_overlay_cache(self.data.fit_params, self._overlay_t)
+    # Arrange / show dialog ---------------------------------------------------
+    def _open_arrange(self):
+        win = self._arrange_win
+        if win is not None and win.winfo_exists():
+            win.lift(); win.focus_force(); self._refresh_arrange()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Group order and visibility")
+        self._arrange_win = win
+        ttk.Label(win, text="Order applies to every tab.  Double-click (or Show / hide)\n"
+                            "to hide a group.  Reordering switches Order to Custom.",
+                  foreground="gray", font=("", 8), justify="left").pack(padx=10, pady=(8, 4),
+                                                                        anchor="w")
+        self._arr_lb = tk.Listbox(win, height=16, width=40, exportselection=False, font=("", 10))
+        self._arr_lb.pack(padx=10, fill=tk.BOTH, expand=True)
+        self._arr_lb.bind("<Double-Button-1>", lambda _e: self._arrange_toggle())
+        bf = ttk.Frame(win); bf.pack(padx=10, pady=8, fill=tk.X)
+        for txt, fn in (("▲", lambda: self._arrange_move(-1)), ("▼", lambda: self._arrange_move(1)),
+                        ("Show / hide", self._arrange_toggle),
+                        ("All", lambda: self._arrange_all(True)),
+                        ("None", lambda: self._arrange_all(False))):
+            ttk.Button(bf, text=txt, command=fn, style="Toolbutton").pack(side=tk.LEFT, padx=1)
+        ttk.Button(bf, text="Close", command=win.destroy).pack(side=tk.RIGHT)
+        self._refresh_arrange()
 
-    def _update_status(self):
-        def _s(lbl, ok, yes, no):
-            lbl.config(text=yes if ok else no, foreground="black" if ok else "gray")
-        _s(self.lbl_orig,  self.data.original_traces   is not None, "Orig. traces:      \u2713", "Orig. traces:      \u2717")
-        _s(self.lbl_boot,  self.data.bootstrap_traces  is not None, "Bootstrap traces:  \u2713", "Bootstrap traces:  \u2717")
-        _s(self.lbl_fit,   self.data.fit_params        is not None, "Fit params:        \u2713", "Fit params:        \u2717")
-        _s(self.lbl_offb,  self.data.off_baseline_boot is not None, "OFF baseline boot: \u2713", "OFF baseline boot: \u2717")
-        _s(self.lbl_offi,  self.data.off_baseline_ind  is not None, "OFF baseline ind:  \u2713", "OFF baseline ind:  \u2717")
-        _s(self.lbl_offt,  self.data.off_traces        is not None, "OFF traces (opt):  \u2713", "OFF traces (opt):  \u2717")
+    def _refresh_arrange(self, sel: Optional[int] = None):
+        win = self._arrange_win
+        if win is None or not win.winfo_exists():
+            return
+        self._arr_keys = self._ordered_keys()
+        self._arr_lb.delete(0, tk.END)
+        for k in self._arr_keys:
+            gc = self.groups[k]
+            self._arr_lb.insert(tk.END, f"{'✓' if gc.visible else '✗'}  {gc.label}")
+            if not gc.visible:
+                self._arr_lb.itemconfig(tk.END, foreground="gray")
+        if sel is not None and 0 <= sel < len(self._arr_keys):
+            self._arr_lb.selection_set(sel); self._arr_lb.see(sel)
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # Per-tab Y-axis state
-    # ─────────────────────────────────────────────────────────────────────────
-    def _save_ylim_state(self):
-        i = self._active_tab_idx
-        self._tab_ylim_state[i] = (
-            self.auto_ylim.get(),
-            self.ymin_e.get(),
-            self.ymax_e.get(),
-        )
+    def _arrange_move(self, d: int):
+        cur = self._arr_lb.curselection()
+        if not cur:
+            return
+        i, keys = cur[0], list(self._arr_keys)
+        j = i + d
+        if not 0 <= j < len(keys):
+            return
+        keys[i], keys[j] = keys[j], keys[i]
+        self.custom_order = keys
+        self.order_var.set("Custom")
+        self._refresh_arrange(j)
+        self.refresh()
 
-    def _load_ylim_state(self, tab_idx: int):
-        auto, ymin, ymax = self._tab_ylim_state[tab_idx]
-        self.auto_ylim.set(auto)
-        self.ymin_e.delete(0, tk.END); self.ymin_e.insert(0, ymin)
-        self.ymax_e.delete(0, tk.END); self.ymax_e.insert(0, ymax)
+    def _arrange_toggle(self):
+        cur = self._arr_lb.curselection()
+        if not cur:
+            return
+        gc = self.groups[self._arr_keys[cur[0]]]
+        gc.visible = not gc.visible
+        self._refresh_arrange(cur[0])
+        self.refresh()
 
-    def _on_ylim_change(self):
-        """User edited a Y-axis widget — save state then refresh."""
-        self._save_ylim_state()
+    def _arrange_all(self, state: bool):
+        for k in self._present_keys():
+            self.groups[k].visible = state
+        self._refresh_arrange()
+        self.refresh()
+
+    # Per-group lines dialog (v5 Configure sub-rows) ----------------------------
+    def _open_lines(self):
+        win = self._lines_win
+        if win is not None and win.winfo_exists():
+            win.lift(); win.focus_force(); self._refresh_lines()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Trace lines per group")
+        self._lines_win = win
+        self._lines_body = ttk.Frame(win, padding=10)
+        self._lines_body.pack(fill=tk.BOTH, expand=True)
+        self._refresh_lines()
+
+    def _refresh_lines(self):
+        win = self._lines_win
+        if win is None or not win.winfo_exists():
+            return
+        body = self._lines_body
+        for w in body.winfo_children():
+            w.destroy()
+        heads = ("Group", "Trace", "SEM / CI", "Model fit", "Fit band")
+        for c, h in enumerate(heads):
+            ttk.Label(body, text=h, font=("", 9, "bold")).grid(row=0, column=c, sticky="w", padx=4)
+        fields = ("show_raw_mean", "show_raw_sem", "show_fit_line", "show_fit_ci")
+        for r, k in enumerate(self._ordered_keys(), start=1):
+            gc = self.groups[k]
+            ttk.Label(body, text=gc.label).grid(row=r, column=0, sticky="w", padx=4)
+            for c, f in enumerate(fields, start=1):
+                v = tk.BooleanVar(value=getattr(gc, f))
+                dep_off = (f == "show_raw_sem" and not gc.show_raw_mean) or \
+                          (f == "show_fit_ci" and not gc.show_fit_line)
+                ttk.Checkbutton(body, variable=v, state="disabled" if dep_off else "normal",
+                                command=lambda g=gc, ff=f, vv=v: self._on_line(g, ff, vv)).grid(
+                    row=r, column=c, padx=4)
+        ttk.Button(body, text="Close", command=win.destroy).grid(
+            row=len(self.groups) + 2, column=0, columnspan=5, sticky="e", pady=(8, 0))
+
+    def _on_line(self, gc, f, var):
+        setattr(gc, f, bool(var.get()))
+        if f == "show_raw_mean" and not gc.show_raw_mean:
+            gc.show_raw_sem = False
+        if f == "show_fit_line" and not gc.show_fit_line:
+            gc.show_fit_ci = False
+        self._refresh_lines()
         self.refresh()
 
     # ─────────────────────────────────────────────────────────────────────────
     # Shared plot helpers
     # ─────────────────────────────────────────────────────────────────────────
-    def _apply_ylim(self, ax):
-        if self.auto_ylim.get():
+    def _get_smooth_sigma(self) -> float:
+        try:    return max(0.0, float(self.smooth_sigma.get()))
+        except: return 0.0
+
+    def _apply_ylim(self, ax, idx):
+        if self.y_auto[idx].get():
             return
-        lo = safe_float(self.ymin_e.get(), np.nan)
-        hi = safe_float(self.ymax_e.get(), np.nan)
+        lo = safe_float(self.y_min[idx].get(), np.nan)
+        hi = safe_float(self.y_max[idx].get(), np.nan)
         if np.isfinite(lo) and np.isfinite(hi) and lo < hi:
             ax.set_ylim(lo, hi)
 
@@ -1277,7 +1450,51 @@ class RichardsViewerApp:
                 leg = ax.get_legend()
                 if leg: leg.remove()
 
-    _TAB_NAMES = ["Encounter Traces", "Fit Parameters", "OFF Baseline", "OFF Traces"]
+    def _empty(self, idx, msg, size=11):
+        ax = self.axes[idx]
+        ax._arr_kind = None
+        ax.text(0.5, 0.5, msg, ha="center", va="center", fontsize=size, color="gray",
+                transform=ax.transAxes)
+        self._plot_export[idx] = None
+        self.canvases[idx].draw_idle()
+
+    def _no_exp(self, idx):
+        return self._empty(idx, "Open a folder to begin" if not self.experiments
+                           else "Pick an experiment (Exp)", 16)
+
+    def _meta(self, idx, e: Experiment, extra) -> list:
+        return ([("Tab", TAB_NAMES[idx]),
+                 ("Exported", pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")),
+                 ("Experiment", e.name), ("Folder", str(e.path)),
+                 ("Sex filter", self.tab_sex[idx].get()),
+                 ("Genotype filter", self.tab_geno[idx].get()),
+                 ("Treatment filter", self.tab_trt[idx].get()),
+                 ("Group order", self.order_var.get())] + list(extra))
+
+    @staticmethod
+    def _gmask(df, gc):
+        return ((df["sex"].astype(str) == gc.sex) &
+                (df["strain_genotype"].astype(str) == gc.genotype) &
+                (df["treatment"].astype(str) == gc.treatment))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Figure size
+    # ─────────────────────────────────────────────────────────────────────────
+    def _active_idx(self) -> int:
+        try:
+            return self.nb.index(self.nb.select())
+        except Exception:
+            return 0
+
+    def _on_tab_change(self):
+        idx = self._active_idx()
+        if idx >= len(TAB_NAMES):
+            if self.arranger is not None:
+                self.arranger.redraw()
+        else:
+            self.refresh()
+        self._refresh_colors_dialog()
+        self._set_status()
 
     def _resize_fig(self, fig, w, h):
         """Resize figure (inches) + widget (pixels) + recenter on workspace."""
@@ -1286,45 +1503,24 @@ class RichardsViewerApp:
         margins = self._fig_margins.get(fig, {})
         if margins:
             fig.subplots_adjust(**margins)
-        px_w = int(w * dpi)
-        px_h = int(h * dpi)
-        canvas    = self._fig_canvas.get(fig)
+        px_w, px_h = int(w * dpi), int(h * dpi)
+        canvas = self._fig_canvas.get(fig)
         workspace = self._fig_workspace.get(fig)
-        win_id    = self._fig_win_id.get(fig)
+        win_id = self._fig_win_id.get(fig)
         if canvas is not None:
-            widget = canvas.get_tk_widget()
-            widget.config(width=px_w, height=px_h)
+            canvas.get_tk_widget().config(width=px_w, height=px_h)
             if workspace is not None and win_id is not None:
                 workspace.bind("<Configure>",
                     lambda e, wid=win_id, fw=px_w, fh=px_h, ws=workspace:
-                        ws.coords(wid, max(0, (e.width-fw)//2), max(0, (e.height-fh)//2)))
+                        ws.coords(wid, max(0, (e.width - fw) // 2), max(0, (e.height - fh) // 2)))
                 def _do_center(ws=workspace, wid=win_id, fw=px_w, fh=px_h):
-                    ws_w = ws.winfo_width()
-                    ws_h = ws.winfo_height()
+                    ws_w, ws_h = ws.winfo_width(), ws.winfo_height()
                     if ws_w > 1 and ws_h > 1:
-                        ws.coords(wid, max(0, (ws_w-fw)//2), max(0, (ws_h-fh)//2))
+                        ws.coords(wid, max(0, (ws_w - fw) // 2), max(0, (ws_h - fh) // 2))
                     else:
                         ws.after(50, _do_center)
                 _do_center()
             canvas.draw()
-
-    def _active_fig(self):
-        idx = self.nb.index(self.nb.select())
-        return (self.fig_tr, self.fig_fit, self.fig_ob, self.fig_ot)[idx]
-
-    def _on_tab_change(self):
-        """Save current tab's Y-axis state, load new tab's, then refresh."""
-        self._save_ylim_state()
-        new_idx = self.nb.index(self.nb.select())
-        self._active_tab_idx = new_idx
-        self._load_ylim_state(new_idx)
-        fig = self._active_fig()
-        w, h = fig.get_size_inches()
-        self.fig_w.delete(0, tk.END); self.fig_w.insert(0, f"{w:.1f}")
-        self.fig_h.delete(0, tk.END); self.fig_h.insert(0, f"{h:.1f}")
-        if hasattr(self, "fig_tab_lbl"):
-            self.fig_tab_lbl.config(text=self._TAB_NAMES[new_idx])
-        self.refresh()
 
     def _square_h(self, fig, w) -> float:
         """Compute H so axes AREA is square given W and this figure's margins."""
@@ -1339,31 +1535,34 @@ class RichardsViewerApp:
             return self._square_h(fig, w)
         return h_entered
 
-    def _apply_fig_size(self):
-        w     = safe_float(self.fig_w.get(), 10.0)
-        h_raw = safe_float(self.fig_h.get(),  6.0)
-        h     = self._resolve_h(self._active_fig(), w, h_raw)
+    def _size_from_vars(self, idx):
+        w = safe_float(self.fig_w[idx].get(), 10.0)
+        h = safe_float(self.fig_h[idx].get(), 6.0)
+        if w > 0 and h > 0 and (abs(self.figs[idx].get_figwidth() - w) > 0.005 or
+                                abs(self.figs[idx].get_figheight() - h) > 0.005):
+            self._resize_fig(self.figs[idx], w, h)
+
+    def _apply_fig_size(self, idx):
+        w = safe_float(self.fig_w[idx].get(), 10.0)
+        h = self._resolve_h(self.figs[idx], w, safe_float(self.fig_h[idx].get(), 6.0))
         if w > 0 and h > 0:
-            self.fig_h.delete(0, tk.END); self.fig_h.insert(0, f"{h:.2f}")
-            self._resize_fig(self._active_fig(), w, h)
+            self.fig_h[idx].set(f"{h:.2f}")
+            self._resize_fig(self.figs[idx], w, h)
             self.refresh()
 
-    def _apply_fig_size_all(self):
-        w     = safe_float(self.fig_w.get(), 10.0)
-        h_raw = safe_float(self.fig_h.get(),  6.0)
+    def _apply_fig_size_all(self, idx):
+        w = safe_float(self.fig_w[idx].get(), 10.0)
+        h_raw = safe_float(self.fig_h[idx].get(), 6.0)
         if w > 0:
-            for fig in (self.fig_tr, self.fig_fit, self.fig_ob, self.fig_ot):
+            for i, fig in enumerate(self.figs):
                 h = self._resolve_h(fig, w, h_raw)
+                self.fig_w[i].set(f"{w:g}"); self.fig_h[i].set(f"{h:.2f}")
                 self._resize_fig(fig, w, h)
-            h_active = self._resolve_h(self._active_fig(), w, h_raw)
-            self.fig_h.delete(0, tk.END); self.fig_h.insert(0, f"{h_active:.2f}")
             self.refresh()
 
     # ─────────────────────────────────────────────────────────────────────────
     # Violin helpers
     # ─────────────────────────────────────────────────────────────────────────
-    _DEFAULT_MIN_SPACING = 0.8
-
     def _get_violin_width(self, n):
         if self.violin_auto_w.get():
             return 0.80
@@ -1393,287 +1592,550 @@ class RichardsViewerApp:
             parts["bodies"][i].set_facecolor(col)
             parts["bodies"][i].set_alpha(0.80)
             parts["bodies"][i].set_edgecolor("none")
+            parts["bodies"][i].set_gid(f"{labels[i]} · violin")
 
         ax.set_xlim(0.5, n + 0.5)
-
-        xs     = list(range(1, n + 1))
         means  = [np.mean(d) for d in data_list]
         # Bootstrap 95% CI via percentiles.
         # Do NOT divide by sqrt(N) — replicates are not independent.
         lo_err = [means[i] - np.percentile(d, 2.5)  for i, d in enumerate(data_list)]
         hi_err = [np.percentile(d, 97.5) - means[i] for i, d in enumerate(data_list)]
-        ax.errorbar(xs, means, yerr=[lo_err, hi_err], fmt="o", color="black",
-                    markersize=6, markerfacecolor="black", markeredgecolor="black",
-                    linewidth=1.8, capsize=5, capthick=1.8, zorder=5,
-                    label="mean \u00b1 95% CI (bootstrap)")
+        for i in range(n):           # one errorbar per group = one layer per group
+            eb = ax.errorbar([i + 1], [means[i]], yerr=[[lo_err[i]], [hi_err[i]]], fmt="o",
+                             color="black", markersize=6, markerfacecolor="black",
+                             markeredgecolor="black", linewidth=1.8, capsize=5,
+                             capthick=1.8, zorder=5, label="_nolegend_")
+            _gid_errorbar(eb, f"{labels[i]} · mean ± 95% CI")
         ax.set_xticks(range(1, n + 1))
         ax.set_xticklabels(labels, rotation=45, ha="right")
+        ax._arr_kind = "violin"
+        return means, lo_err, hi_err
+
+    def _violin_export(self, groups, data_list, means, lo_err, hi_err, colors, values_tbl):
+        summ = pd.DataFrame([{
+            "Group": gc.label, "sex": gc.sex, "strain_genotype": gc.genotype,
+            "treatment": gc.treatment, "x position": i + 1, "n": len(d), "mean": m,
+            "CI 2.5%": m - lo, "CI 97.5%": m + hi, "median": float(np.median(d)), "colour": c}
+            for i, (gc, d, m, lo, hi, c) in
+            enumerate(zip(groups, data_list, means, lo_err, hi_err, colors))])
+        return {"Values": pd.concat(values_tbl, ignore_index=True), "Summary": summ}
+
+    @staticmethod
+    def _values_tbl(gc, sub, value_col, values, id_cols):
+        t = sub[[c for c in id_cols if c in sub.columns]].copy().reset_index(drop=True)
+        t[value_col] = values
+        t.insert(0, "treatment", gc.treatment); t.insert(0, "strain_genotype", gc.genotype)
+        t.insert(0, "sex", gc.sex); t.insert(0, "Group", gc.label)
+        return t
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Export
+    # Tab 0 — Encounter traces
     # ─────────────────────────────────────────────────────────────────────────
-    def _export_figure(self):
-        idx  = self.nb.index(self.nb.select())
-        figs = [self.fig_tr, self.fig_fit, self.fig_ob, self.fig_ot]
-        fp   = filedialog.asksaveasfilename(
-                   defaultextension=".png",
-                   filetypes=[("PNG", "*.png"), ("SVG", "*.svg"),
-                               ("PDF", "*.pdf"), ("All files", "*.*")])
-        if not fp:
-            return
-        import os
-        fig_to_save   = figs[idx]
-        saved_margins = self._fig_margins.get(fig_to_save, {})
-        # tight_layout before save so labels always fit regardless of figure size
-        fig_to_save.tight_layout(pad=0.6)
-        if os.path.splitext(fp)[1].lower() == ".svg":
-            import io as _io
-            buf = _io.BytesIO()
-            fig_to_save.savefig(buf, format="svg", transparent=True)
-            with open(fp, "wb") as _f:
-                _f.write(_postprocess_svg(buf.getvalue()))
-        else:
-            fig_to_save.savefig(fp, dpi=150, transparent=True)
-        # Restore fixed margins so interactive view is unchanged
-        if saved_margins:
-            fig_to_save.subplots_adjust(**saved_margins)
-        messagebox.showinfo("Exported", f"Saved:\n{fp}")
+    def _trace_rows(self, gc, t, mu, lo, hi):
+        return pd.DataFrame({"Group": gc.label, "sex": gc.sex, "strain_genotype": gc.genotype,
+                             "treatment": gc.treatment, "time_rel (s)": t, "mean": mu,
+                             "band low": lo, "band high": hi,
+                             "band shown": bool(gc.show_raw_sem and gc.show_raw_mean)})
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # Refresh dispatcher
-    # ─────────────────────────────────────────────────────────────────────────
-    def refresh(self):
-        if self._in_refresh:
-            return
-        self._in_refresh = True
-        try:
-            idx = self.nb.index(self.nb.select())
-            if hasattr(self, "fig_tr"):
-                fig = (self.fig_tr, self.fig_fit, self.fig_ob, self.fig_ot)[idx]
-                w, h = fig.get_size_inches()
-                self.fig_w.delete(0, tk.END); self.fig_w.insert(0, f"{w:.1f}")
-                self.fig_h.delete(0, tk.END); self.fig_h.insert(0, f"{h:.1f}")
-                if hasattr(self, "fig_tab_lbl"):
-                    self.fig_tab_lbl.config(text=self._TAB_NAMES[idx])
-            [self._plot_traces,
-             self._plot_fit_violin,
-             self._plot_off_baseline,
-             self._plot_off_traces][idx]()
-        finally:
-            self._in_refresh = False
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # Tab 0 — Encounter traces  (unchanged from v5(1))
-    # ─────────────────────────────────────────────────────────────────────────
     def _plot_traces(self):
-        ax = self.ax_tr
+        idx, ax = 0, self.ax_tr
         ax.clear()
+        e = self._tab_experiment(idx)
+        if e is None:
+            return self._no_exp(idx)
+        on_df, kind = self._on_traces(e)
+        if on_df is None:
+            return self._empty(idx, "No windowed_speed_data(_original).csv in this experiment")
+        cache = self._stats(e, "on")
 
-        if not self._on_cache:
-            if self.data.original_traces is None and self.data.bootstrap_traces is None:
-                ax.text(0.5, 0.5,
-                        "Load  windowed_speed_data_original.csv\n"
-                        "or windowed_speed_data.csv",
-                        ha="center", va="center", fontsize=9, transform=ax.transAxes)
-                self.canvas_tr.draw_idle()
-                return
-            self._rebuild_caches()
-
-        using_orig = self.data.original_traces is not None
-        ci_label   = "mean \u00b1 SEM" if using_orig else "mean \u00b1 95% CI (bootstrap)"
-
+        using_orig = kind == "original_traces"
+        ci_label   = "mean ± SEM" if using_orig else "mean ± 95% CI (bootstrap)"
         ov_ci_mode = self.overlay_ci_mode.get()   # global: "ci" or "sem"
 
-        plotted_gcs = []
-        for gc in self._visible_groups():
-            entry = self._on_cache.get(gc.key)
+        plotted_gcs, rows = [], []
+        for gc in self._visible_groups(idx):
+            entry = cache.get(gc.key)
             if entry is None:
                 continue
+            col = self._gcolor(gc)
             t, mu, lo, hi = entry
             if gc.show_raw_sem and gc.show_raw_mean:
-                ax.fill_between(t, lo, hi, color=gc.color, alpha=SEM_ALPHA,
-                                linewidth=0.6, edgecolor=gc.color, antialiased=True)
+                rb = ax.fill_between(t, lo, hi, color=col, alpha=SEM_ALPHA,
+                                     linewidth=0.6, edgecolor=col, antialiased=True)
+                rb.set_gid(f"{gc.label} · {'SEM' if using_orig else '95% CI'} ribbon")
             if gc.show_raw_mean:
-                ax.plot(t, mu, color=gc.color, linewidth=2.0, label=gc.label)
+                ln, = ax.plot(t, mu, color=col, linewidth=2.0, label=gc.label)
+                ln.set_gid(f"{gc.label} · mean")
+                rows.append(self._trace_rows(gc, t, mu, lo, hi))
             plotted_gcs.append(gc)
+        if not plotted_gcs:
+            return self._empty(idx, "No trace data for selected groups")
 
-        if self._overlay_cache:
+        overlay = self._overlay(e)
+        fit_rows = []
+        if overlay:
             for gc in plotted_gcs:
                 if not gc.show_fit_line:
                     continue
-                ov_entry = self._overlay_cache.get(gc.key)
+                ov_entry = overlay.get(gc.key)
                 if ov_entry is None:
                     continue
+                col = self._gcolor(gc)
                 mean_c, lo_ci, hi_ci, lo_sem, hi_sem = ov_entry
+                lo_band = lo_ci if ov_ci_mode == "ci" else lo_sem
+                hi_band = hi_ci if ov_ci_mode == "ci" else hi_sem
                 if gc.show_fit_ci:
-                    lo_band = lo_ci if ov_ci_mode == "ci" else lo_sem
-                    hi_band = hi_ci if ov_ci_mode == "ci" else hi_sem
-                    ax.fill_between(self._overlay_t, lo_band, hi_band,
-                                    color=gc.color, alpha=SEM_ALPHA * 0.55,
-                                    linewidth=0, antialiased=True)
-                ax.plot(self._overlay_t, mean_c, color=gc.color, linestyle="--",
-                        linewidth=2.0, alpha=0.85, label=f"{gc.label}  (fit)")
+                    fb = ax.fill_between(self._overlay_t, lo_band, hi_band,
+                                         color=col, alpha=SEM_ALPHA * 0.55,
+                                         linewidth=0, antialiased=True)
+                    fb.set_gid(f"{gc.label} · fit {'95% CI' if ov_ci_mode == 'ci' else 'SEM'} band")
+                fl, = ax.plot(self._overlay_t, mean_c, color=col, linestyle="--",
+                              linewidth=2.0, alpha=0.85, label=f"{gc.label}  (fit)")
+                fl.set_gid(f"{gc.label} · fit")
+                fit_rows.append(pd.DataFrame({
+                    "Group": gc.label, "t (s)": self._overlay_t, "fit mean": mean_c,
+                    "fit band low": lo_band, "fit band high": hi_band,
+                    "band shown": bool(gc.show_fit_ci)}))
 
-        ax.axvline(0, color="#444444", linestyle=":", linewidth=1.2, alpha=0.6)
+        vl = ax.axvline(0, color="#444444", linestyle=":", linewidth=1.2, alpha=0.6)
+        vl.set_gid("food encounter (t = 0)")
         ax.set_xlim(TRACE_X_MIN, TRACE_X_MAX)
-        ax.set_title(self._get_tab_title(0, f"Encounter-centred speed  ({ci_label})"))
+        ax.set_title(self._get_tab_title(idx, f"Encounter-centred speed  ({ci_label})"))
         ax.set_xlabel("Time relative to food encounter (s)")
         ax.set_ylabel("Speed (mm/s)")
-        self._apply_ylim(ax)
-        self._apply_ticks(ax, 0)
+        self._apply_ylim(ax, idx)
+        self._apply_ticks(ax, idx)
         self._apply_display(ax, self.fig_tr, has_legend=True)
+        ax._arr_kind = "trace"
         self.canvas_tr.draw_idle()
 
+        sheets = {}
+        if rows:
+            sheets["Traces"] = pd.concat(rows, ignore_index=True)
+        if fit_rows:
+            sheets["Fit curves"] = pd.concat(fit_rows, ignore_index=True)
+        fp = e.files.get("fit_params")
+        self._plot_export[idx] = {"sheets": sheets, "meta": self._meta(idx, e, [
+            ("Trace file", str(e.files.get(kind))),
+            ("Line / band", "mean ± SEM across animals" if using_orig
+             else "mean, 2.5 / 97.5 percentiles across bootstrap replicate means"),
+            ("Smoothing σ", f"{self._get_smooth_sigma():g}"),
+            ("Fit curves", (f"mean of converged bootstrap logistic fits ({fp}); band = "
+                            + ("2.5 / 97.5 percentiles of curves" if ov_ci_mode == "ci"
+                               else "± SEM (std / √N) of curves")) if fit_rows else "off")])}
+
     # ─────────────────────────────────────────────────────────────────────────
-    # Tab 1 — Fit parameters violin  (unchanged from v5(1))
+    # Tab 1 — Fit parameters violin
     # ─────────────────────────────────────────────────────────────────────────
     def _plot_fit_violin(self):
-        ax = self.ax_fit
+        idx, ax = 1, self.ax_fit
         ax.clear()
-
-        if self.data.fit_params is None:
-            ax.text(0.5, 0.5, "Load  richards_fit_parameters.csv",
-                    ha="center", va="center", transform=ax.transAxes)
-            self.canvas_fit.draw_idle()
-            return
-
-        df    = self.data.fit_params
+        e = self._tab_experiment(idx)
+        if e is None:
+            return self._no_exp(idx)
+        df = e.data.get("fit_params")
+        if df is None:
+            return self._empty(idx, "No richards_fit_parameters.csv (bootstrap) in this experiment")
         param = self.param_var.get()
         if param not in df.columns:
-            ax.text(0.5, 0.5, f"Column '{param}' not found in fit parameters CSV",
-                    ha="center", va="center", transform=ax.transAxes)
-            self.canvas_fit.draw_idle()
-            return
+            return self._empty(idx, f"Column '{param}' not found in fit parameters CSV")
 
         # Scores are ratios where lower = more slowing; invert so the plotted
         # quantity is "slowing increase" (0 = no slowing, 1 = fully stopped).
         INVERT_SCORES = {"food_detection_score", "food_encounter_score"}
         invert = param in INVERT_SCORES
 
-        data_list, labels, colors = [], [], []
-        for gc in self._visible_groups():
-            vals = df[(df["sex"] == gc.sex) & (df["strain_genotype"] == gc.genotype) &
-                      (df["treatment"] == gc.treatment)][param].dropna().values
+        groups, data_list, labels, colors, tbl = [], [], [], [], []
+        for gc in self._visible_groups(idx):
+            sub = df[self._gmask(df, gc)].dropna(subset=[param])
+            vals = sub[param].values
             if len(vals) == 0:
                 continue
             if invert:
                 vals = 1.0 - vals
-            data_list.append(vals); labels.append(gc.label); colors.append(gc.color)
-
+            groups.append(gc); data_list.append(vals)
+            labels.append(gc.label); colors.append(self._gcolor(gc))
+            tbl.append(self._values_tbl(gc, sub, ("1 - " + param) if invert else param, vals,
+                                        ("bootstrap_replicate", "converged")))
         if not data_list:
-            ax.text(0.5, 0.5, "No fit data for selected groups",
-                    ha="center", va="center", transform=ax.transAxes)
-            self.canvas_fit.draw_idle()
-            return
+            return self._empty(idx, "No fit data for selected groups")
 
-        self._draw_violin(ax, self.fig_fit, data_list, labels, colors)
+        means, lo_err, hi_err = self._draw_violin(ax, self.fig_fit, data_list, labels, colors)
 
         score_labels = {
-            "food_detection_score": "1 \u2212 detection score  (slowing at detection)",
-            "food_encounter_score": "1 \u2212 encounter score  (slowing at encounter)",
+            "food_detection_score": "1 − detection score  (slowing at detection)",
+            "food_encounter_score": "1 − encounter score  (slowing at encounter)",
         }
-        ylabel = score_labels.get(param, param)
-        ax.set_title(self._get_tab_title(1, f"Fit parameter \u2014 {param}"))
-        ax.set_ylabel(ylabel)
-        self._apply_ylim(ax)
-        self._apply_ticks(ax, 1)
+        ax.set_title(self._get_tab_title(idx, f"Fit parameter — {param}"))
+        ax.set_ylabel(score_labels.get(param, param))
+        self._apply_ylim(ax, idx)
+        self._apply_ticks(ax, idx)
         self._apply_display(ax, self.fig_fit, has_legend=False)
         self.canvas_fit.draw_idle()
 
+        self._plot_export[idx] = {
+            "sheets": self._violin_export(groups, data_list, means, lo_err, hi_err, colors, tbl),
+            "meta": self._meta(idx, e, [
+                ("File", str(e.files.get("fit_params"))),
+                ("Parameter", param + ("  (plotted as 1 − score)" if invert else "")),
+                ("Point / error bar", "mean ± 95% CI (2.5 / 97.5 percentiles of bootstrap replicates)"),
+                ("Violin width", "auto (0.80)" if self.violin_auto_w.get() else self.violin_w.get()),
+                ("KDE bandwidth", "Scott" if self.violin_auto_bw.get() else self.violin_bw.get())])}
+
     # ─────────────────────────────────────────────────────────────────────────
-    # Tab 2 — OFF baseline violin  (unchanged from v5(1))
+    # Tab 2 — OFF baseline violin
     # ─────────────────────────────────────────────────────────────────────────
     def _plot_off_baseline(self):
-        ax = self.ax_ob
+        idx, ax = 2, self.ax_ob
         ax.clear()
-
+        e = self._tab_experiment(idx)
+        if e is None:
+            return self._no_exp(idx)
         source = self.off_source.get()
-        df     = (self.data.off_baseline_boot if source == "bootstrap"
-                  else self.data.off_baseline_ind)
+        kind = "off_baseline_boot" if source == "bootstrap" else "off_baseline_ind"
+        df = e.data.get(kind)
         if df is None:
             fname = ("off_food_bootstrap_baselines.csv" if source == "bootstrap"
                      else "off_food_individual_baselines.csv")
-            ax.text(0.5, 0.5, f"Load  {fname}",
-                    ha="center", va="center", transform=ax.transAxes)
-            self.canvas_ob.draw_idle()
-            return
-
+            return self._empty(idx, f"No {fname} in this experiment")
         if not {"baseline_speed", "sex", "treatment", "strain_genotype"}.issubset(df.columns):
-            ax.text(0.5, 0.5, "OFF baseline CSV missing required columns",
-                    ha="center", va="center", transform=ax.transAxes)
-            self.canvas_ob.draw_idle()
-            return
+            return self._empty(idx, "OFF baseline CSV missing required columns")
 
         work = df.copy()
         work["baseline_speed"] = pd.to_numeric(work["baseline_speed"], errors="coerce")
         work = work.dropna(subset=["baseline_speed"])
 
-        data_list, labels, colors = [], [], []
-        for gc in self._visible_groups():
-            vals = work[(work["sex"] == gc.sex) & (work["strain_genotype"] == gc.genotype) &
-                        (work["treatment"] == gc.treatment)]["baseline_speed"].values
+        groups, data_list, labels, colors, tbl = [], [], [], [], []
+        for gc in self._visible_groups(idx):
+            sub = work[self._gmask(work, gc)]
+            vals = sub["baseline_speed"].values
             if len(vals) == 0:
                 continue
-            data_list.append(vals); labels.append(gc.label); colors.append(gc.color)
-
+            groups.append(gc); data_list.append(vals)
+            labels.append(gc.label); colors.append(self._gcolor(gc))
+            tbl.append(self._values_tbl(gc, sub, "baseline_speed", vals,
+                                        ("bootstrap_replicate", "sample_size", "assay_num",
+                                         "track_num")))
         if not data_list:
-            ax.text(0.5, 0.5, "No OFF baseline data for selected groups",
-                    ha="center", va="center", transform=ax.transAxes)
-            self.canvas_ob.draw_idle()
-            return
+            return self._empty(idx, "No OFF baseline data for selected groups")
 
-        self._draw_violin(ax, self.fig_ob, data_list, labels, colors)
-        ax.set_title(self._get_tab_title(2, f"OFF-food baseline speed  ({source})"))
+        means, lo_err, hi_err = self._draw_violin(ax, self.fig_ob, data_list, labels, colors)
+        ax.set_title(self._get_tab_title(idx, f"OFF-food baseline speed  ({source})"))
         ax.set_ylabel("baseline_speed  (mm/s)")
-        self._apply_ylim(ax)
-        self._apply_ticks(ax, 2)
+        self._apply_ylim(ax, idx)
+        self._apply_ticks(ax, idx)
         self._apply_display(ax, self.fig_ob, has_legend=False)
         self.canvas_ob.draw_idle()
 
+        self._plot_export[idx] = {
+            "sheets": self._violin_export(groups, data_list, means, lo_err, hi_err, colors, tbl),
+            "meta": self._meta(idx, e, [
+                ("File", str(e.files.get(kind))), ("Source", source),
+                ("Point / error bar", "mean ± 95% CI (2.5 / 97.5 percentiles of values)"),
+                ("Violin width", "auto (0.80)" if self.violin_auto_w.get() else self.violin_w.get()),
+                ("KDE bandwidth", "Scott" if self.violin_auto_bw.get() else self.violin_bw.get())])}
+
     # ─────────────────────────────────────────────────────────────────────────
-    # Tab 3 — OFF food windowed traces  (unchanged from v5(1))
+    # Tab 3 — OFF food windowed traces
     # ─────────────────────────────────────────────────────────────────────────
     def _plot_off_traces(self):
-        ax = self.ax_ot
+        idx, ax = 3, self.ax_ot
         ax.clear()
+        e = self._tab_experiment(idx)
+        if e is None:
+            return self._no_exp(idx)
+        if "off_traces" not in e.data:
+            return self._empty(idx, "No off_food_windowed_speed_data.csv in this experiment\n"
+                                    "(written by the bootstrap script in bootstrap mode)")
+        cache = self._stats(e, "off")
 
-        if not self._off_cache:
-            if self.data.off_traces is None:
-                ax.text(0.5, 0.5,
-                        "Load  off_food_windowed_speed_data.csv\n"
-                        "(output by richards_speed_analysis_FINAL.py in bootstrap mode)\n\n"
-                        "columns: time_rel, speed, bootstrap_replicate, sex, treatment, strain_genotype",
-                        ha="center", va="center", fontsize=9, transform=ax.transAxes)
-            else:
-                self._rebuild_caches()
-            self.canvas_ot.draw_idle()
-            return
-
-        for gc in self._visible_groups():
-            entry = self._off_cache.get(gc.key)
+        rows, plotted = [], 0
+        for gc in self._visible_groups(idx):
+            entry = cache.get(gc.key)
             if entry is None:
                 continue
+            col = self._gcolor(gc)
             t, mu, lo, hi = entry
             if gc.show_raw_sem and gc.show_raw_mean:
-                ax.fill_between(t, lo, hi, color=gc.color, alpha=SEM_ALPHA,
-                                linewidth=0.6, edgecolor=gc.color, antialiased=True)
+                rb = ax.fill_between(t, lo, hi, color=col, alpha=SEM_ALPHA,
+                                     linewidth=0.6, edgecolor=col, antialiased=True)
+                rb.set_gid(f"{gc.label} · 95% CI ribbon")
             if gc.show_raw_mean:
-                ax.plot(t, mu, color=gc.color, linewidth=2.0, label=gc.label)
+                ln, = ax.plot(t, mu, color=col, linewidth=2.0, label=gc.label)
+                ln.set_gid(f"{gc.label} · mean")
+                rows.append(self._trace_rows(gc, t, mu, lo, hi))
+            plotted += 1
+        if not plotted:
+            return self._empty(idx, "No OFF trace data for selected groups")
 
-        ax.axvline(0, color="#444444", linestyle=":", linewidth=1.2, alpha=0.6)
-        ax.set_title(self._get_tab_title(3, "OFF-food traces  (mean \u00b1 95% CI)"))
+        vl = ax.axvline(0, color="#444444", linestyle=":", linewidth=1.2, alpha=0.6)
+        vl.set_gid("encounter (t = 0)")
+        ax.set_title(self._get_tab_title(idx, "OFF-food traces  (mean ± 95% CI)"))
         ax.set_xlabel("Time relative to encounter (s)")
         ax.set_ylabel("Speed (mm/s)")
-        self._apply_ylim(ax)
-        self._apply_ticks(ax, 3)
+        self._apply_ylim(ax, idx)
+        self._apply_ticks(ax, idx)
         self._apply_display(ax, self.fig_ot, has_legend=True)
+        ax._arr_kind = "trace"
         self.canvas_ot.draw_idle()
+
+        self._plot_export[idx] = {
+            "sheets": {"Traces": pd.concat(rows, ignore_index=True)} if rows else {},
+            "meta": self._meta(idx, e, [
+                ("File", str(e.files.get("off_traces"))),
+                ("Line / band", "mean, 2.5 / 97.5 percentiles across bootstrap replicate means"
+                 if "bootstrap_replicate" in e.data["off_traces"].columns
+                 else "mean ± SEM"),
+                ("Smoothing σ", f"{self._get_smooth_sigma():g}")])}
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Refresh dispatcher
+    # ─────────────────────────────────────────────────────────────────────────
+    _PLOTTERS = ("_plot_traces", "_plot_fit_violin", "_plot_off_baseline", "_plot_off_traces")
+
+    def _plot_tab(self, idx: int):
+        getattr(self, self._PLOTTERS[idx])()
+        w, h = self.figs[idx].get_size_inches()      # violins may have widened it
+        self.fig_w[idx].set(f"{w:.2f}".rstrip("0").rstrip("."))
+        self.fig_h[idx].set(f"{h:.2f}".rstrip("0").rstrip("."))
+
+    def refresh(self):
+        if self._loading or self._in_refresh or not hasattr(self, "figs"):
+            return
+        self._in_refresh = True
+        try:
+            idx = self._active_idx()
+            if idx < len(TAB_NAMES):
+                self._plot_tab(idx)
+                self._set_status()
+        finally:
+            self._in_refresh = False
+        self._refresh_colors_dialog()
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Export: figure, data
+    # ─────────────────────────────────────────────────────────────────────────
+    def _export_figure(self):
+        idx = self._active_idx()
+        if idx >= len(TAB_NAMES):
+            return
+        fig = self.figs[idx]
+        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_",
+                      f"{TAB_NAMES[idx]}_{self.tab_exp[idx].get()}").strip("_")
+        fp = filedialog.asksaveasfilename(
+            defaultextension=".svg", initialfile=stem,
+            filetypes=[("SVG (vector, named layers)", "*.svg"), ("PDF", "*.pdf"),
+                       ("PNG", "*.png"), ("All files", "*.*")])
+        if not fp:
+            return
+        # tight_layout before save so labels always fit regardless of figure size
+        saved_margins = self._fig_margins.get(fig, {})
+        fig.tight_layout(pad=0.6)
+        try:
+            if os.path.splitext(fp)[1].lower() == ".svg":
+                if save_editable_svg is not None:
+                    svg = save_editable_svg(fig, None, transparent=True)
+                else:
+                    import io as _io
+                    buf = _io.BytesIO()
+                    fig.savefig(buf, format="svg", transparent=True)
+                    svg = buf.getvalue()
+                with open(fp, "wb") as fh:
+                    fh.write(_postprocess_svg(svg))
+            else:
+                # v5 saved PNG at 150 dpi; the arranger and opto use 300
+                fig.savefig(fp, dpi=self.export_dpi(), transparent=True)
+        except Exception as ex:
+            messagebox.showerror("Export failed", str(ex))
+            return
+        finally:
+            if saved_margins:      # restore fixed margins so the interactive view is unchanged
+                fig.subplots_adjust(**saved_margins)
+            self.canvases[idx].draw_idle()
+        messagebox.showinfo("Exported", f"Saved:\n{fp}")
+
+    def _export_plot_data(self):
+        idx = self._active_idx()
+        rec = self._plot_export.get(idx) if idx < len(TAB_NAMES) else None
+        if not rec or all(df is None or df.empty for df in rec["sheets"].values()):
+            messagebox.showwarning("Nothing to export",
+                                   "This tab has no plotted data yet.\nDraw the graph first.")
+            return
+        exp = dict(rec["meta"]).get("Experiment", "")
+        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{TAB_NAMES[idx]}_{exp}").strip("_")
+        stem = f"{stem}_{pd.Timestamp.now():%Y-%m-%d}"
+        types = ([("Excel workbook", "*.xlsx")] if XLSX_OK else []) + \
+                [("CSV (one file per sheet)", "*.csv")]
+        fp = filedialog.asksaveasfilename(defaultextension=".xlsx" if XLSX_OK else ".csv",
+                                          filetypes=types, initialfile=stem,
+                                          title="Export plotted data")
+        if not fp:
+            return
+        try:
+            written, sheets = write_plot_export(rec, fp)
+        except Exception as ex:
+            messagebox.showerror("Export failed", str(ex))
+            return
+        n_main = len(next(iter(sheets.values())))
+        messagebox.showinfo("Exported", f"Saved {n_main:,} data rows ({len(sheets)} sheet(s)):\n"
+                            + "\n".join(written[:6]) + ("\n…" if len(written) > 6 else ""))
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Figure Arranger: recipes, templates, figure data
+    # ─────────────────────────────────────────────────────────────────────────
+    _TPL_SKIP = {"global_exp_var"}
+    _G_FIELDS = ("visible", "color", "override",
+                 "show_raw_mean", "show_raw_sem", "show_fit_line", "show_fit_ci")
+
+    def _var_items(self):
+        for name, val in vars(self).items():
+            if name in self._TPL_SKIP:
+                continue
+            if isinstance(val, tk.Variable):
+                yield name, None, val
+            elif isinstance(val, list) and val and all(isinstance(v, tk.Variable) for v in val):
+                for k, v in enumerate(val):
+                    yield name, k, v
+
+    @staticmethod
+    def _k2s(k):
+        return "|".join(k)
+
+    def _snapshot_settings(self) -> dict:
+        snap = {}
+        for name, k, v in self._var_items():
+            try:
+                snap[name if k is None else f"{name}[{k}]"] = v.get()
+            except tk.TclError:
+                pass
+        return {"vars": snap,
+                "groups": {self._k2s(k): [getattr(gc, f) for f in self._G_FIELDS]
+                           for k, gc in self.groups.items()},
+                "custom_order": [self._k2s(k) for k in self.custom_order]}
+
+    def _restore_settings(self, snap: dict):
+        vals = snap.get("vars", {})
+        for name, k, v in self._var_items():
+            key = name if k is None else f"{name}[{k}]"
+            if key in vals:
+                try:
+                    v.set(vals[key])
+                except tk.TclError:
+                    pass
+        for ks, st in snap.get("groups", {}).items():
+            key = tuple(ks.split("|"))
+            if len(key) != 3:
+                continue
+            gc = self.groups.get(key)
+            if gc is None:                 # not loaded yet: keep its look for later
+                gc = self.groups[key] = GroupConfig(*key)
+            for f, v in zip(self._G_FIELDS, st):
+                setattr(gc, f, v)
+        if "custom_order" in snap:
+            self.custom_order = [tuple(s.split("|")) for s in snap["custom_order"]]
+
+    def _tab_recipe(self, idx: int) -> dict:
+        return {"tab": idx, "tab_name": TAB_NAMES[idx], "exp": self.tab_exp[idx].get(),
+                **self._snapshot_settings()}
+
+    def _panel_tab_name(self, idx: int, exp: str) -> str:
+        return f"{TAB_NAMES[idx]} [{exp}]" if exp else TAB_NAMES[idx]
+
+    def _send_to_arranger(self):
+        idx = self._active_idx()
+        if self.arranger is None or idx >= len(TAB_NAMES):
+            return
+        lbl = self._tab_send_lbls.get(idx)
+        if not self._plot_export.get(idx):
+            msg, col = "Nothing to send — draw the graph first.", "#b05000"
+        else:
+            try:
+                n_plot, n_leg = self.arranger.add_from_figure(
+                    self.figs[idx], self._panel_tab_name(idx, self.tab_exp[idx].get()),
+                    recipe=self._tab_recipe(idx))
+            except Exception as ex:
+                messagebox.showerror("Send failed", str(ex))
+                return
+            extra = f" + {n_leg} legend" if n_leg else ""
+            msg, col = f"✓ {n_plot} panel(s) sent{extra} — see Figure Arranger tab", "black"
+        if lbl is not None:
+            lbl.configure(text=msg, foreground=col)
+
+    def _replay(self, r: dict, exp: str) -> Optional[int]:
+        idx = r.get("tab")
+        if idx is None or not (0 <= idx < len(TAB_NAMES)):
+            return None
+        self._restore_settings(r)
+        self.tab_exp[idx].set(exp)
+        self._size_from_vars(idx)
+        self._plot_export[idx] = None
+        self._plot_tab(idx)
+        return idx
+
+    def _restore_user(self, mine: dict):
+        self._restore_settings(mine)
+        for i in range(len(TAB_NAMES)):
+            self._size_from_vars(i)
+            self._plot_tab(i)
+
+    def build_figure(self, recipes, exp: str, place, done=None):
+        """Draw each recipe's tab for `exp` and hand the figure to
+        place(recipe, fig, tab_name).  The user's own settings are restored."""
+        mine = self._snapshot_settings()
+        skipped = []
+        self._loading = True
+        try:
+            for r in recipes:
+                idx = self._replay(r, exp)
+                if idx is None:
+                    skipped.append(r.get("tab_name", "?")); continue
+                if not self._plot_export.get(idx):
+                    skipped.append(f"{TAB_NAMES[idx]} (no data in {exp})"); continue
+                place(r, self.figs[idx], self._panel_tab_name(idx, exp))
+        finally:
+            self._restore_user(mine)
+            self._loading = False
+        if done:
+            done(skipped)
+
+    def export_figure_data(self, items, base: str, ext: str, done=None):
+        """Arranger 'Export figure data': each panel's tab redrawn exactly as
+        the panel was made, written to <base>_<letter>_<panel><ext>."""
+        mine = self._snapshot_settings()
+        log = []
+        self._loading = True
+        try:
+            for letter, pname, r in items:
+                exp = r.get("built_exp") or r.get("exp", "")
+                idx = self._replay(r, exp)
+                rec = self._plot_export.get(idx) if idx is not None else None
+                if idx is None:
+                    log.append((letter, pname, "", "skipped: unknown tab")); continue
+                if not rec:
+                    log.append((letter, pname, "", f"skipped: nothing plotted for {exp}")); continue
+                rec = {"sheets": rec["sheets"],
+                       "meta": [("Figure panel", f"{letter} — {pname}")] + list(rec["meta"])}
+                tag = re.sub(r"[^A-Za-z0-9]+", "_", pname).strip("_")[:60]
+                try:
+                    written, _ = write_plot_export(rec, f"{base}_{letter}_{tag}{ext}")
+                    log.append((letter, pname, "; ".join(os.path.basename(w) for w in written), "ok"))
+                except Exception as ex:
+                    log.append((letter, pname, "", f"failed: {ex}"))
+        finally:
+            self._restore_user(mine)
+            self._loading = False
+        try:
+            pd.DataFrame(log, columns=["Panel", "Name", "Files", "Status"]).to_csv(
+                f"{base}__index.csv", index=False)
+        except OSError:
+            pass
+        if done:
+            done(log)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 def main():
     root = tk.Tk()
-    root.geometry("1280x820")
     RichardsViewerApp(root)
     root.mainloop()
 

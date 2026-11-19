@@ -639,7 +639,9 @@ class RichardsViewerApp:
         ttk.Button(top, text="Open folder…",
                    command=lambda: self.open_folder(add=False)).pack(side=tk.LEFT)
         ttk.Button(top, text="Add folder…",
-                   command=lambda: self.open_folder(add=True)).pack(side=tk.LEFT, padx=(4, 12))
+                   command=lambda: self.open_folder(add=True)).pack(side=tk.LEFT, padx=(4, 4))
+        ttk.Button(top, text="Load CSVs…",
+                   command=self.load_csvs).pack(side=tk.LEFT, padx=(0, 12))
         ttk.Label(top, text="Exp (all tabs):").pack(side=tk.LEFT)
         self.global_exp_cb = ttk.Combobox(top, textvariable=self.global_exp_var,
                                           state="readonly", width=34, values=[])
@@ -667,7 +669,8 @@ class RichardsViewerApp:
             ttk.Label(parent, text=label).pack(side=tk.LEFT)
         e = ttk.Entry(parent, textvariable=var, width=width)
         e.pack(side=tk.LEFT, padx=padx)
-        for ev in ("<Return>", "<FocusOut>"):
+        # redraw while typing, as v5 / v3 did (size boxes use Apply instead)
+        for ev in ("<Return>", "<FocusOut>", "<KeyRelease>"):
             e.bind(ev, lambda _e: (cmd or self.refresh)())
         return e
 
@@ -926,6 +929,52 @@ class RichardsViewerApp:
         self.refresh()
         self._set_status(f"{len(new)} experiment(s) {'added' if add else 'found'} in {root} "
                          f"— {len(self.experiments)} open.")
+
+    MANUAL_EXP = "Loaded CSVs"
+
+    def load_csvs(self):
+        """v5 'Load CSVs (Auto-Detect)': pick any Richards output CSVs (from
+        any folders); each is recognised by its columns and goes into the
+        'Loaded CSVs' experiment (a later file of the same type replaces the
+        earlier one, as in v5)."""
+        files = filedialog.askopenfilenames(
+            title="Select Richards output CSVs",
+            filetypes=[("CSV", "*.csv"), ("All files", "*.*")])
+        if not files:
+            return
+        name = self.MANUAL_EXP
+        e = self.experiments.get(name)
+        if e is None:
+            e = self.experiments[name] = Experiment(name, Path(files[0]).parent)
+        got, bad = [], []
+        for fp in files:
+            try:
+                cols = pd.read_csv(fp, nrows=0).columns
+            except Exception as ex:
+                messagebox.showerror("Load error", f"Could not read:\n{fp}\n\n{ex}")
+                continue
+            kind = classify_csv(cols, fp)
+            if kind is None:
+                bad.append(fp)
+                continue
+            e.files[kind] = Path(fp)
+            got.append(KIND_LABELS[kind])
+        for fp in bad:
+            messagebox.showwarning("Unrecognized",
+                                   f"Could not classify CSV (unexpected columns):\n{fp}")
+        if not got:
+            return
+        # reload this experiment with the new file set
+        e.loaded, e.error, e.data = False, "", {}
+        e.on_cache, e.off_cache, e.overlay_cache = {}, {}, None
+        self._plot_export.clear()
+        self._update_exp_lists()
+        self.global_exp_var.set(name)
+        for v in self.tab_exp:
+            v.set(name)
+        self._exp(name)
+        self.refresh()
+        messagebox.showinfo("Loaded", "Loaded:\n" + "\n".join(f"  \u2022 {x}" for x in got))
 
     def _exp(self, name: str) -> Optional[Experiment]:
         """The experiment, loaded on first use (then cached)."""

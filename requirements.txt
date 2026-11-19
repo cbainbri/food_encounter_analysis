@@ -22,3 +22,7 @@ torchvision>=0.23.0
 
 # Segment Anything (required for automatic_mask_borders.py)
 segment-anything @ git+https://github.com/facebookresearch/segment-anything.git@dca509fe793f601edb92606367a655c15ac00fdf
+
+# Graph viewer: Export data as .xlsx, Figure Arranger vector PDF
+openpyxl>=3.1
+pypdf>=4.0

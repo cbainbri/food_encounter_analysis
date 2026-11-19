@@ -639,14 +639,14 @@ class RichardsViewerApp:
         ttk.Button(top, text="Open folder…",
                    command=lambda: self.open_folder(add=False)).pack(side=tk.LEFT)
         ttk.Button(top, text="Add folder…",
-                   command=lambda: self.open_folder(add=True)).pack(side=tk.LEFT, padx=(4, 4))
-        ttk.Button(top, text="Load CSVs…",
-                   command=self.load_csvs).pack(side=tk.LEFT, padx=(0, 12))
+                   command=lambda: self.open_folder(add=True)).pack(side=tk.LEFT, padx=(4, 12))
         ttk.Label(top, text="Exp (all tabs):").pack(side=tk.LEFT)
         self.global_exp_cb = ttk.Combobox(top, textvariable=self.global_exp_var,
                                           state="readonly", width=34, values=[])
         self.global_exp_cb.pack(side=tk.LEFT, padx=(2, 10))
         self.global_exp_cb.bind("<<ComboboxSelected>>", lambda _: self._on_global_exp())
+        ttk.Button(top, text="Rename…", command=self.rename_experiment).pack(side=tk.LEFT,
+                                                                           padx=(0, 10))
         self.exp_status = ttk.Label(top, text="Open a folder: every food bootstrap output "
                                               "folder inside it becomes an experiment.",
                                     foreground="gray", font=("", 9))
@@ -930,52 +930,6 @@ class RichardsViewerApp:
         self._set_status(f"{len(new)} experiment(s) {'added' if add else 'found'} in {root} "
                          f"— {len(self.experiments)} open.")
 
-    MANUAL_EXP = "Loaded CSVs"
-
-    def load_csvs(self):
-        """v5 'Load CSVs (Auto-Detect)': pick any Richards output CSVs (from
-        any folders); each is recognised by its columns and goes into the
-        'Loaded CSVs' experiment (a later file of the same type replaces the
-        earlier one, as in v5)."""
-        files = filedialog.askopenfilenames(
-            title="Select Richards output CSVs",
-            filetypes=[("CSV", "*.csv"), ("All files", "*.*")])
-        if not files:
-            return
-        name = self.MANUAL_EXP
-        e = self.experiments.get(name)
-        if e is None:
-            e = self.experiments[name] = Experiment(name, Path(files[0]).parent)
-        got, bad = [], []
-        for fp in files:
-            try:
-                cols = pd.read_csv(fp, nrows=0).columns
-            except Exception as ex:
-                messagebox.showerror("Load error", f"Could not read:\n{fp}\n\n{ex}")
-                continue
-            kind = classify_csv(cols, fp)
-            if kind is None:
-                bad.append(fp)
-                continue
-            e.files[kind] = Path(fp)
-            got.append(KIND_LABELS[kind])
-        for fp in bad:
-            messagebox.showwarning("Unrecognized",
-                                   f"Could not classify CSV (unexpected columns):\n{fp}")
-        if not got:
-            return
-        # reload this experiment with the new file set
-        e.loaded, e.error, e.data = False, "", {}
-        e.on_cache, e.off_cache, e.overlay_cache = {}, {}, None
-        self._plot_export.clear()
-        self._update_exp_lists()
-        self.global_exp_var.set(name)
-        for v in self.tab_exp:
-            v.set(name)
-        self._exp(name)
-        self.refresh()
-        messagebox.showinfo("Loaded", "Loaded:\n" + "\n".join(f"  \u2022 {x}" for x in got))
-
     def _exp(self, name: str) -> Optional[Experiment]:
         """The experiment, loaded on first use (then cached)."""
         e = self.experiments.get(name)
@@ -1022,6 +976,32 @@ class RichardsViewerApp:
 
     def _tab_experiment(self, idx: int) -> Optional[Experiment]:
         return self._exp(self.tab_exp[idx].get())
+
+    def rename_experiment(self, new: Optional[str] = None):
+        """Tag the experiment shown in the top bar with your own name
+        (e.g. 'WT vs tph-1'); default is its folder name.  For this session."""
+        old = self.global_exp_var.get()
+        if old not in self.experiments:
+            messagebox.showwarning("No experiment", "Open a folder first.")
+            return
+        if new is None:
+            from tkinter import simpledialog
+            new = simpledialog.askstring("Rename experiment",
+                                         f"Name for\n{self.experiments[old].path}",
+                                         initialvalue=old, parent=self.root)
+        new = (new or "").strip()
+        if not new or new == old:
+            return
+        if new in self.experiments:
+            messagebox.showwarning("Name in use", f"'{new}' is already an experiment.")
+            return
+        self.experiments = {(new if k == old else k): v for k, v in self.experiments.items()}
+        self.experiments[new].name = new
+        for v in [self.global_exp_var] + self.tab_exp:
+            if v.get() == old:
+                v.set(new)
+        self._update_exp_lists()
+        self.refresh()
 
     def _update_exp_lists(self):
         names = list(self.experiments)

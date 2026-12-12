@@ -29,6 +29,7 @@ from tqdm import tqdm  # (imported but not required; left for backward compatibi
 import sys
 import io
 from multiprocessing import Pool, cpu_count
+from scipy.special import expit
 
 warnings.filterwarnings('ignore')
 
@@ -92,160 +93,215 @@ class OneSampleResult:
 # Parallel Processing Worker Functions
 # =============================================================================
 
+def _make_task_seeds(master_seed: int, n_tasks: int) -> list:
+    """Derive n_tasks independent integer seeds from master_seed via SeedSequence."""
+    ss = np.random.SeedSequence(master_seed)
+    return [int(c.generate_state(1)[0]) for c in ss.spawn(n_tasks)]
+
+
+# Global dict populated once per worker process by the matching initializer.
+_PERM_DATA: dict = {}
+
+
+def _extract_param(fit_result: dict, parameter: str, explicit_denominator: float) -> float:
+    """Extract a single parameter value from a fit result dict."""
+    if parameter == 'food_detection_score':
+        if not np.isfinite(explicit_denominator) or explicit_denominator == 0:
+            return np.nan
+        return fit_result['y_initial'] / explicit_denominator
+    if parameter == 'food_encounter_score':
+        yi = fit_result.get('y_initial', np.nan)
+        yf = fit_result.get('y_final', np.nan)
+        if np.isfinite(yi) and np.isfinite(yf) and yi != 0:
+            return yf / yi
+        return np.nan
+    val = fit_result.get(parameter, np.nan)
+    return float(val) if np.isfinite(val) else np.nan
+
+
+def _precompute_traces(animal_dataframes: list, time_grid: np.ndarray) -> np.ndarray:
+    """Interpolate each animal onto time_grid; missing/bad animals stay all-NaN."""
+    n = len(animal_dataframes)
+    traces = np.full((n, len(time_grid)), np.nan, dtype=np.float64)
+    for i, df in enumerate(animal_dataframes):
+        t = df['time_rel'].to_numpy()
+        s = df['speed'].to_numpy()
+        if len(t) < 2:
+            continue
+        order = np.argsort(t)
+        try:
+            traces[i, :] = np.interp(time_grid, t[order], s[order],
+                                      left=np.nan, right=np.nan)
+        except Exception:
+            pass
+    return traces
+
+
+def _group_time_grid(animal_dataframes: list) -> np.ndarray:
+    """Derive a 1-s-spaced time grid from the union of all animals' time ranges."""
+    all_t = np.concatenate([df['time_rel'].to_numpy() for df in animal_dataframes])
+    t_min, t_max = np.nanmin(all_t), np.nanmax(all_t)
+    n = int((t_max - t_min) / 1.0) + 1
+    return np.linspace(t_min, t_max, n)
+
+
+# ---------------------------------------------------------------------------
+# Pool initializers — one per worker type
+# ---------------------------------------------------------------------------
+
+def _init_perm_standard_worker(all_traces, time_grid, n_a,
+                                parameter, trajectory_agg, denom_a, denom_b):
+    _PERM_DATA['all_traces']     = all_traces
+    _PERM_DATA['time_grid']      = time_grid
+    _PERM_DATA['n_a']            = n_a
+    _PERM_DATA['parameter']      = parameter
+    _PERM_DATA['trajectory_agg'] = trajectory_agg
+    _PERM_DATA['denom_a']        = denom_a
+    _PERM_DATA['denom_b']        = denom_b
+
+
+def _init_perm_maxt_worker(comparisons, time_grid, parameter, trajectory_agg):
+    # comparisons: list of (all_traces, n_a, denom_a, denom_b)
+    _PERM_DATA['comparisons']    = comparisons
+    _PERM_DATA['time_grid']      = time_grid
+    _PERM_DATA['parameter']      = parameter
+    _PERM_DATA['trajectory_agg'] = trajectory_agg
+
+
+def _init_perm_baseline_standard_worker(all_baselines, n_a):
+    _PERM_DATA['all_baselines'] = all_baselines   # 1-D float64 array
+    _PERM_DATA['n_a']           = n_a
+
+
+def _init_perm_baseline_maxt_worker(comparisons):
+    # comparisons: list of (all_baselines, n_a)
+    _PERM_DATA['comparisons'] = comparisons
+
+
 def _permutation_worker_standard(args):
     """
-    Worker function for CLASSICAL permutation test (no bootstrap within permutation).
-    Must be at module level for multiprocessing.
-
-    Denominators for score parameters are fixed per group (pre-computed before the
-    permutation loop) and passed in explicitly. This ensures the null distribution
-    is generated with the same denominator convention as the observed statistic,
-    preventing artificial inflation of null variance.
-
-    Args:
-        args: (perm_idx, all_animals_copy, n_a, parameter, trajectory_agg,
-               denom_a, denom_b)
-            denom_a: Pre-computed denominator for group A (scalar, or np.nan if
-                     parameter needs no denominator).
-            denom_b: Pre-computed denominator for group B (same).
-
-    Returns:
-        null_diff or None if fit failed
+    Classical permutation test worker.  Trace data lives in _PERM_DATA (set once
+    per worker by _init_perm_standard_worker); task tuple is (perm_idx, task_seed).
     """
-    perm_idx, all_animals_copy, n_a, parameter, trajectory_agg, denom_a, denom_b = args
+    perm_idx, task_seed = args
 
-    # Shuffle animals WITHOUT replacement (classical permutation)
-    np.random.shuffle(all_animals_copy)
+    all_traces     = _PERM_DATA['all_traces']
+    time_grid      = _PERM_DATA['time_grid']
+    n_a            = _PERM_DATA['n_a']
+    parameter      = _PERM_DATA['parameter']
+    trajectory_agg = _PERM_DATA['trajectory_agg']
+    denom_a        = _PERM_DATA['denom_a']
+    denom_b        = _PERM_DATA['denom_b']
 
-    # Split into two groups of original sizes
-    perm_a = all_animals_copy[:n_a]
-    perm_b = all_animals_copy[n_a:]
+    rng = np.random.default_rng(task_seed)
+    perm = rng.permutation(all_traces.shape[0])
+    idx_a, idx_b = perm[:n_a], perm[n_a:]
 
-    # Aggregate ALL animals and fit (NO sampling/bootstrap).
-    # Pass fixed denominators so the score is always computed as
-    #   numerator(shuffled animals) / fixed_group_denominator
-    # rather than looking up the denominator from whichever animal happens
-    # to appear first in the shuffled subgroup.
-    est_a = aggregate_all_and_fit(perm_a, parameter, trajectory_agg,
-                                  explicit_denominator=denom_a)
-    est_b = aggregate_all_and_fit(perm_b, parameter, trajectory_agg,
-                                  explicit_denominator=denom_b)
-
-    if not np.isnan(est_a) and not np.isnan(est_b):
-        return est_a - est_b
+    if trajectory_agg == 'mean':
+        agg_a = np.nanmean(all_traces[idx_a], axis=0)
+        agg_b = np.nanmean(all_traces[idx_b], axis=0)
     else:
+        agg_a = np.nanmedian(all_traces[idx_a], axis=0)
+        agg_b = np.nanmedian(all_traces[idx_b], axis=0)
+
+    fit_a = fit_single_robust(time_grid, agg_a, loss='huber')
+    fit_b = fit_single_robust(time_grid, agg_b, loss='huber')
+
+    if not fit_a.get('converged') or not fit_b.get('converged'):
         return None
+
+    est_a = _extract_param(fit_a, parameter, denom_a)
+    est_b = _extract_param(fit_b, parameter, denom_b)
+
+    if np.isnan(est_a) or np.isnan(est_b):
+        return None
+    return est_a - est_b
 
 
 def _permutation_worker_maxt(args):
     """
-    Worker function for CLASSICAL Max-T permutation test (no bootstrap within permutation).
-    Must be at module level for multiprocessing.
-
-    Denominators are fixed per group (see _permutation_worker_standard for rationale).
-
-    Args:
-        args: (perm_idx, comparisons_data, parameter, trajectory_agg)
-        comparisons_data: List of (group_a_animals, group_b_animals, denom_a, denom_b)
-
-    Returns:
-        max_stat or None if all fits failed
+    Classical Max-T permutation test worker.  Trace data lives in _PERM_DATA
+    (set once per worker by _init_perm_maxt_worker); task tuple is (perm_idx, task_seed).
     """
-    perm_idx, comparisons_data, parameter, trajectory_agg = args
+    perm_idx, task_seed = args
 
+    comparisons    = _PERM_DATA['comparisons']   # list of (all_traces, n_a, denom_a, denom_b)
+    time_grid      = _PERM_DATA['time_grid']
+    parameter      = _PERM_DATA['parameter']
+    trajectory_agg = _PERM_DATA['trajectory_agg']
+
+    rng = np.random.default_rng(task_seed)
     perm_stats = []
 
-    for group_a_animals, group_b_animals, denom_a, denom_b in comparisons_data:
-        # Pool and shuffle WITHOUT replacement
-        all_animals = group_a_animals + group_b_animals
-        np.random.shuffle(all_animals)
+    for all_traces, n_a, denom_a, denom_b in comparisons:
+        perm = rng.permutation(all_traces.shape[0])
+        idx_a, idx_b = perm[:n_a], perm[n_a:]
 
-        n_a = len(group_a_animals)
-        perm_a = all_animals[:n_a]
-        perm_b = all_animals[n_a:]
+        if trajectory_agg == 'mean':
+            agg_a = np.nanmean(all_traces[idx_a], axis=0)
+            agg_b = np.nanmean(all_traces[idx_b], axis=0)
+        else:
+            agg_a = np.nanmedian(all_traces[idx_a], axis=0)
+            agg_b = np.nanmedian(all_traces[idx_b], axis=0)
 
-        # Fixed denominators per group (see rationale above)
-        est_a = aggregate_all_and_fit(perm_a, parameter, trajectory_agg,
-                                      explicit_denominator=denom_a)
-        est_b = aggregate_all_and_fit(perm_b, parameter, trajectory_agg,
-                                      explicit_denominator=denom_b)
+        fit_a = fit_single_robust(time_grid, agg_a, loss='huber')
+        fit_b = fit_single_robust(time_grid, agg_b, loss='huber')
+
+        if not fit_a.get('converged') or not fit_b.get('converged'):
+            continue
+
+        est_a = _extract_param(fit_a, parameter, denom_a)
+        est_b = _extract_param(fit_b, parameter, denom_b)
 
         if not np.isnan(est_a) and not np.isnan(est_b):
-            perm_diff = est_a - est_b
-            perm_stats.append(abs(perm_diff))
+            perm_stats.append(abs(est_a - est_b))
 
-    if len(perm_stats) > 0:
-        return max(perm_stats)
-    else:
-        return None
+    return max(perm_stats) if perm_stats else None
 
 
 
 def _permutation_worker_baseline(args):
     """
-    Worker function for CLASSICAL permutation test on OFF-food baselines (no curve fitting).
-    
-    Args:
-        args: (perm_idx, all_animals_copy, n_a)
-    
-    Returns:
-        null_diff or None if computation failed
+    Classical baseline permutation worker.  Baseline array lives in _PERM_DATA
+    (set once per worker by _init_perm_baseline_standard_worker); task is (perm_idx, task_seed).
     """
-    perm_idx, all_animals_copy, n_a = args
-    
-    # Shuffle animals WITHOUT replacement
-    np.random.shuffle(all_animals_copy)
-    
-    # Split into two groups of original sizes
-    perm_a = all_animals_copy[:n_a]
-    perm_b = all_animals_copy[n_a:]
-    
-    # Aggregate baselines (no fitting)
-    mean_a = aggregate_baselines_mean(perm_a)
-    mean_b = aggregate_baselines_mean(perm_b)
-    
-    if not np.isnan(mean_a) and not np.isnan(mean_b):
+    perm_idx, task_seed = args
+
+    all_baselines = _PERM_DATA['all_baselines']   # 1-D float64 array
+    n_a           = _PERM_DATA['n_a']
+
+    rng = np.random.default_rng(task_seed)
+    perm = rng.permutation(len(all_baselines))
+
+    mean_a = float(np.nanmean(all_baselines[perm[:n_a]]))
+    mean_b = float(np.nanmean(all_baselines[perm[n_a:]]))
+
+    if np.isfinite(mean_a) and np.isfinite(mean_b):
         return mean_a - mean_b
-    else:
-        return None
+    return None
 
 
 def _permutation_worker_baseline_maxt(args):
     """
-    Worker function for CLASSICAL Max-T permutation test on OFF-food baselines.
-    
-    Args:
-        args: (perm_idx, comparisons_data)
-        comparisons_data: List of (group_a_animals, group_b_animals) tuples
-    
-    Returns:
-        max_stat or None if all computations failed
+    Classical baseline Max-T permutation worker.  Baseline arrays live in _PERM_DATA
+    (set once per worker by _init_perm_baseline_maxt_worker); task is (perm_idx, task_seed).
     """
-    perm_idx, comparisons_data = args
-    
+    perm_idx, task_seed = args
+
+    comparisons = _PERM_DATA['comparisons']   # list of (all_baselines, n_a)
+
+    rng = np.random.default_rng(task_seed)
     perm_stats = []
-    
-    for group_a_animals, group_b_animals in comparisons_data:
-        # Pool and shuffle WITHOUT replacement
-        all_animals = group_a_animals + group_b_animals
-        np.random.shuffle(all_animals)
-        
-        n_a = len(group_a_animals)
-        perm_a = all_animals[:n_a]
-        perm_b = all_animals[n_a:]
-        
-        # Aggregate baselines
-        mean_a = aggregate_baselines_mean(perm_a)
-        mean_b = aggregate_baselines_mean(perm_b)
-        
-        if not np.isnan(mean_a) and not np.isnan(mean_b):
-            perm_diff = mean_a - mean_b
-            perm_stats.append(abs(perm_diff))
-    
-    if len(perm_stats) > 0:
-        return max(perm_stats)
-    else:
-        return None
+
+    for all_baselines, n_a in comparisons:
+        perm = rng.permutation(len(all_baselines))
+        mean_a = float(np.nanmean(all_baselines[perm[:n_a]]))
+        mean_b = float(np.nanmean(all_baselines[perm[n_a:]]))
+
+        if np.isfinite(mean_a) and np.isfinite(mean_b):
+            perm_stats.append(abs(mean_a - mean_b))
+
+    return max(perm_stats) if perm_stats else None
 
 # =============================================================================
 # Core Permutation Functions
@@ -261,6 +317,16 @@ def logistic_curve(t, y_initial, y_final, B, M):
         denom = 1.0 + np.exp(-B * (t - M))
     denom = np.clip(denom, 1e-10, 1e10)
     return y_initial + A / denom
+
+
+def logistic_jac(params, t, y):
+    """Analytic Jacobian of logistic residuals w.r.t. [y_initial, y_final, B, M].
+    Eliminates 4 finite-difference evaluations per LM iteration."""
+    yi, yf, B, M = params
+    s = expit(B * (t - M))
+    ds = s * (1.0 - s)
+    A = yf - yi
+    return np.column_stack([1.0 - s, s, A * ds * (t - M), -A * ds * B])
 
 
 def fit_single_robust(time_rel: np.ndarray, speed: np.ndarray,
@@ -313,6 +379,7 @@ def fit_single_robust(time_rel: np.ndarray, speed: np.ndarray,
         # Robust fitting with specified loss function
         result = least_squares(
             residuals, p0,
+            jac=logistic_jac,
             loss=loss,
             bounds=(lower, upper),
             max_nfev=20000,
@@ -765,13 +832,21 @@ def standard_permutation_test_baseline(
     if progress_callback:
         progress_callback(0, n_permutations)
 
-    tasks = []
-    for perm_idx in range(n_permutations):
-        all_animals_copy = all_animals.copy()
-        tasks.append((perm_idx, all_animals_copy, n_a))
+    all_baselines = np.array(
+        [float(df['baseline_speed'].iloc[0])
+         if 'baseline_speed' in df.columns and np.isfinite(df['baseline_speed'].iloc[0])
+         else np.nan
+         for df in all_animals],
+        dtype=np.float64,
+    )
+
+    task_seeds = _make_task_seeds(12345, n_permutations)
+    tasks = [(perm_idx, task_seeds[perm_idx]) for perm_idx in range(n_permutations)]
 
     null_diffs = []
-    with Pool(n_cores) as pool:
+    with Pool(n_cores,
+              initializer=_init_perm_baseline_standard_worker,
+              initargs=(all_baselines, n_a)) as pool:
         for i, result in enumerate(pool.imap_unordered(_permutation_worker_baseline, tasks, chunksize=10)):
             if result is not None:
                 null_diffs.append(result)
@@ -830,10 +905,24 @@ def maxt_permutation_test_baseline(
     if progress_callback:
         progress_callback(0, n_permutations)
 
-    tasks = [(i, comparisons_data) for i in range(n_permutations)]
+    comparisons_baselines = []
+    for g_a, g_b in comparisons_data:
+        baselines = np.array(
+            [float(df['baseline_speed'].iloc[0])
+             if 'baseline_speed' in df.columns and np.isfinite(df['baseline_speed'].iloc[0])
+             else np.nan
+             for df in (g_a + g_b)],
+            dtype=np.float64,
+        )
+        comparisons_baselines.append((baselines, len(g_a)))
+
+    task_seeds = _make_task_seeds(12345, n_permutations)
+    tasks = [(i, task_seeds[i]) for i in range(n_permutations)]
 
     max_null_stats = []
-    with Pool(n_cores) as pool:
+    with Pool(n_cores,
+              initializer=_init_perm_baseline_maxt_worker,
+              initargs=(comparisons_baselines,)) as pool:
         for i, result in enumerate(pool.imap_unordered(_permutation_worker_baseline_maxt, tasks, chunksize=10)):
             if result is not None:
                 max_null_stats.append(result)
@@ -971,17 +1060,17 @@ def standard_permutation_test(group_a_animals: List[pd.DataFrame],
     if progress_callback:
         progress_callback(0, n_permutations)
 
-    # Build task list — each worker gets its own copy of the pooled animal list
-    # plus the two fixed denominators.
-    tasks = []
-    for perm_idx in range(n_permutations):
-        all_animals_copy = all_animals.copy()
-        tasks.append((perm_idx, all_animals_copy, n_a, parameter, trajectory_agg,
-                      denom_a, denom_b))
+    time_grid = _group_time_grid(all_animals)
+    all_traces = _precompute_traces(all_animals, time_grid)
 
-    # Run parallel permutations
+    task_seeds = _make_task_seeds(12345, n_permutations)
+    tasks = [(perm_idx, task_seeds[perm_idx]) for perm_idx in range(n_permutations)]
+
     null_diffs = []
-    with Pool(n_cores) as pool:
+    with Pool(n_cores,
+              initializer=_init_perm_standard_worker,
+              initargs=(all_traces, time_grid, n_a, parameter,
+                        trajectory_agg, denom_a, denom_b)) as pool:
         for i, result in enumerate(pool.imap_unordered(_permutation_worker_standard, tasks, chunksize=10)):
             if result is not None:
                 null_diffs.append(result)
@@ -1058,14 +1147,21 @@ def maxt_permutation_test(comparisons: List[Comparison],
                                        off_food_group_mean, on_food_y_initial_group_mean)
         comparisons_data.append((group_a_animals, group_b_animals, denom_a, denom_b))
 
-    # Build task list — comparisons_data is read-only so safe to share across tasks
-    tasks = []
-    for perm_idx in range(n_permutations):
-        tasks.append((perm_idx, comparisons_data, parameter, trajectory_agg))
+    all_animals_all = [df for g_a, g_b, _, _ in comparisons_data for df in (g_a + g_b)]
+    time_grid = _group_time_grid(all_animals_all)
 
-    # Run parallel permutations
+    comparisons_traces = []
+    for g_a, g_b, denom_a, denom_b in comparisons_data:
+        traces = _precompute_traces(g_a + g_b, time_grid)
+        comparisons_traces.append((traces, len(g_a), denom_a, denom_b))
+
+    task_seeds = _make_task_seeds(12345, n_permutations)
+    tasks = [(perm_idx, task_seeds[perm_idx]) for perm_idx in range(n_permutations)]
+
     max_null_stats = []
-    with Pool(n_cores) as pool:
+    with Pool(n_cores,
+              initializer=_init_perm_maxt_worker,
+              initargs=(comparisons_traces, time_grid, parameter, trajectory_agg)) as pool:
         for i, result in enumerate(pool.imap_unordered(_permutation_worker_maxt, tasks, chunksize=10)):
             if result is not None:
                 max_null_stats.append(result)

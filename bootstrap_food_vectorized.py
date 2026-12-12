@@ -42,6 +42,7 @@ import matplotlib
 matplotlib.use('Agg')  # Use non-interactive backend BEFORE importing pyplot
 import matplotlib.pyplot as plt
 from scipy.optimize import curve_fit, OptimizeWarning
+from scipy.special import expit
 
 warnings.filterwarnings("ignore", category=OptimizeWarning)
 plt.rcParams["figure.dpi"] = 110
@@ -469,6 +470,16 @@ def logistic_curve(t, y_initial, y_final, B, M):
     return y_initial + A / denom
 
 
+def logistic_jac(params, t, y):
+    """Analytic Jacobian of logistic residuals w.r.t. [y_initial, y_final, B, M].
+    Eliminates 4 finite-difference evaluations per LM iteration."""
+    yi, yf, B, M = params
+    s = expit(B * (t - M))   # numerically stable sigmoid
+    ds = s * (1.0 - s)
+    A = yf - yi
+    return np.column_stack([1.0 - s, s, A * ds * (t - M), -A * ds * B])
+
+
 def double_richards_curve(t, y1_i, y1_f, B1, M1, nu1, y2_f, B2, M2, nu2):
     """Double Richards curve"""
     with np.errstate(over="ignore", invalid="ignore"):
@@ -479,175 +490,133 @@ def double_richards_curve(t, y1_i, y1_f, B1, M1, nu1, y2_f, B2, M2, nu2):
     return y1_i + term1 + term2
 
 
+def _make_task_seeds(master_seed: int, n_tasks: int) -> list:
+    """Derive n_tasks independent integer seeds from master_seed via SeedSequence."""
+    ss = np.random.SeedSequence(master_seed)
+    return [int(c.generate_state(1)[0]) for c in ss.spawn(n_tasks)]
+
+
+# Global dict populated once per worker process by _init_bootstrap_worker.
+_WORKER_DATA: dict = {}
+
+
+def _init_bootstrap_worker(traces, time_grid, trajectory_agg, sample_size,
+                           treatment, sex, genotype, p0_warm):
+    """Pool initializer: load group data into each worker once instead of per task."""
+    _WORKER_DATA['traces'] = traces            # (n_animals, n_grid) float64
+    _WORKER_DATA['time_grid'] = time_grid      # (n_grid,)
+    _WORKER_DATA['trajectory_agg'] = trajectory_agg
+    _WORKER_DATA['sample_size'] = sample_size
+    _WORKER_DATA['treatment'] = treatment
+    _WORKER_DATA['sex'] = sex
+    _WORKER_DATA['genotype'] = genotype
+    _WORKER_DATA['p0_warm'] = p0_warm          # full-group fit params, or None
+
+
 def _fit_single_bootstrap_replicate(args):
     """
-    Worker function for parallel bootstrap fitting with ROBUST pointwise aggregation (median OR mean).
+    Worker function for parallel bootstrap fitting with ROBUST pointwise aggregation.
     Must be top-level function for multiprocessing.
-    
-    NEW APPROACH:
-    1. Sample animals with replacement
-    2. Align to common time grid
-    3. Aggregate pointwise across animals (median OR mean; median is more robust to outlier animals)
-    4. Fit curve to median trajectory using Huber loss (robust to outlier timepoints)
-    
-    Args:
-        args: tuple of (bootstrap_iter, treatment, sex, genotype, sample_size,
-                       animal_list, windowed_dict, trajectory_agg, window_before, window_after)
-    
-    Returns:
-        dict with fit results and windowed data
+
+    Trace data is loaded once per worker via _init_bootstrap_worker; tasks carry only
+    (bootstrap_iter, task_seed) so per-task pickling overhead is minimal.
     """
     from scipy.optimize import least_squares
-    
-    bootstrap_iter, treatment, sex, genotype, sample_size, animal_list, windowed_dict, trajectory_agg, window_before, window_after = args
-    
-    # Sample animals WITH REPLACEMENT
-    sampled_indices = np.random.choice(len(animal_list), size=sample_size, replace=True)
-    sampled_animals = [animal_list[i] for i in sampled_indices]
-    
-    # Collect windowed data for each sampled animal
-    animal_dataframes = []
-    for (assay, track) in sampled_animals:
-        animal_window = windowed_dict[(assay, track)].copy()
-        animal_dataframes.append(animal_window)
-    
-    # Create common time grid based on GUI window parameters (1.0s intervals to match frame rate)
-    # Total duration = window_before + window_after
-    total_duration = window_before + window_after
-    n_points = int(total_duration / 1.0) + 1  # 1.0s interval (matches video frame rate)
-    time_grid = np.linspace(-window_before, window_after, n_points)
-    
-    # Interpolate each animal to common grid and collect speeds
-    speeds_at_each_time = []
-    for animal_df in animal_dataframes:
-        try:
-            interpolated_speeds = np.interp(time_grid,
-                                           animal_df['time_rel'].values,
-                                           animal_df['speed'].values,
-                                           left=np.nan, right=np.nan)
-            speeds_at_each_time.append(interpolated_speeds)
-        except:
-            continue
-    
-    if len(speeds_at_each_time) == 0:
-        return {
-            'result': {
-                'bootstrap_replicate': bootstrap_iter,
-                'treatment': treatment,
-                'sex': sex,
-                'strain_genotype': genotype,
-                'sample_size': sample_size,
-                'y_initial': np.nan,
-                'y_final': np.nan,
-                'A': np.nan,
-                'B': np.nan,
-                'M': np.nan,
-                'r_squared': np.nan,
-                'converged': False
-            },
-            'windowed': None
-        }
-    
-    # Convert to array: shape (n_animals, n_timepoints)
-    speeds_array = np.array(speeds_at_each_time)
-    
-    # Aggregate pointwise across animals
-    agg = str(trajectory_agg or 'median').strip().lower()
-    if agg == 'mean':
-        agg_trajectory = np.nanmean(speeds_array, axis=0)
+
+    bootstrap_iter, task_seed = args
+
+    traces       = _WORKER_DATA['traces']        # (n_animals, n_grid)
+    time_grid    = _WORKER_DATA['time_grid']
+    traj_agg     = _WORKER_DATA['trajectory_agg']
+    sample_size  = _WORKER_DATA['sample_size']
+    treatment    = _WORKER_DATA['treatment']
+    sex          = _WORKER_DATA['sex']
+    genotype     = _WORKER_DATA['genotype']
+    n_animals    = traces.shape[0]
+
+    rng = np.random.default_rng(task_seed)
+    sampled_indices = rng.choice(n_animals, size=sample_size, replace=True)
+
+    sub = traces[sampled_indices]   # (sample_size, n_grid) — fancy index, no copy
+
+    if traj_agg == 'mean':
+        agg_trajectory = np.nanmean(sub, axis=0)
     else:
-        agg_trajectory = np.nanmedian(speeds_array, axis=0)
-    
-    # Remove NaN values
+        agg_trajectory = np.nanmedian(sub, axis=0)
+
+    _fail = {
+        'result': {
+            'bootstrap_replicate': bootstrap_iter,
+            'treatment': treatment, 'sex': sex, 'strain_genotype': genotype,
+            'sample_size': sample_size,
+            'y_initial': np.nan, 'y_final': np.nan,
+            'A': np.nan, 'B': np.nan, 'M': np.nan,
+            'r_squared': np.nan, 'converged': False,
+        },
+        'windowed': None,
+    }
+
     valid_mask = ~np.isnan(agg_trajectory)
     if np.sum(valid_mask) < 8:
-        return {
-            'result': {
-                'bootstrap_replicate': bootstrap_iter,
-                'treatment': treatment,
-                'sex': sex,
-                'strain_genotype': genotype,
-                'sample_size': sample_size,
-                'y_initial': np.nan,
-                'y_final': np.nan,
-                'A': np.nan,
-                'B': np.nan,
-                'M': np.nan,
-                'r_squared': np.nan,
-                'converged': False
-            },
-            'windowed': None
-        }
-    
+        return _fail
+
     t = time_grid[valid_mask]
     y = agg_trajectory[valid_mask]
-    
+
     try:
-        # Initial guess using robust percentiles
-        yi_guess = np.percentile(y, 10)
-        yf_guess = np.percentile(y, 90)
-        p0 = [yi_guess, yf_guess, 0.1, 0.0]
-        
-        # Robust bounds
         y_p95 = np.percentile(y, 95)
         y_p05 = np.percentile(y, 5)
         y_range = y_p95 - y_p05
-        
-        lower = [max(0, y_p05 - 0.2*y_range), max(0, y_p05 - 0.2*y_range), 
+
+        lower = [max(0, y_p05 - 0.2*y_range), max(0, y_p05 - 0.2*y_range),
                  1e-3, np.min(t) - 60]
-        upper = [y_p95 + 0.2*y_range, y_p95 + 0.2*y_range, 
+        upper = [y_p95 + 0.2*y_range, y_p95 + 0.2*y_range,
                  10.0, np.max(t) + 60]
-        
-        # Define residual function
+
+        p0_cold = [np.percentile(y, 10), np.percentile(y, 90), 0.1, 0.0]
+
         def residuals(params, t, y):
             return logistic_curve(t, *params) - y
-        
-        # Fit with HUBER loss (robust to outlier timepoints)
-        result = least_squares(residuals, p0,
-                              loss='huber',
-                              bounds=(lower, upper),
-                              max_nfev=20000,
-                              args=(t, y))
-        
-        popt = result.x
-        y_i, y_f, B, M = popt
+
+        _fit_kwargs = dict(jac=logistic_jac, loss='huber',
+                           bounds=(lower, upper), max_nfev=20000, args=(t, y))
+
+        result = None
+        p0_warm = _WORKER_DATA.get('p0_warm')
+        if p0_warm is not None:
+            try:
+                eps = 1e-8
+                p0_clipped = np.clip(p0_warm,
+                                     [l + eps for l in lower],
+                                     [u - eps for u in upper])
+                r = least_squares(residuals, p0_clipped, **_fit_kwargs)
+                if r.success:
+                    result = r
+            except Exception:
+                pass
+
+        if result is None:
+            result = least_squares(residuals, p0_cold, **_fit_kwargs)
+
+        y_i, y_f, B, M = result.x
         A = y_f - y_i
-        
         y_pred = logistic_curve(t, y_i, y_f, B, M)
         r2 = 1 - np.sum((y - y_pred)**2) / np.sum((y - y.mean())**2)
         converged = result.success
-        
-    except Exception as e:
-        y_i, y_f, A, B, M = np.nan, np.nan, np.nan, np.nan, np.nan
-        r2 = np.nan
-        converged = False
-    
-    # Prepare windowed data output (median trajectory)
-    wdf_out = pd.DataFrame({
-        'time_rel': t,
-        'speed': y,
-        'bootstrap_replicate': bootstrap_iter,
-        'treatment': treatment,
-        'sex': sex,
-        'strain_genotype': genotype
-    })
-    
+
+    except Exception:
+        return _fail
+
     return {
         'result': {
             'bootstrap_replicate': bootstrap_iter,
-            'treatment': treatment,
-            'sex': sex,
-            'strain_genotype': genotype,
+            'treatment': treatment, 'sex': sex, 'strain_genotype': genotype,
             'sample_size': sample_size,
-            'y_initial': y_i,
-            'y_final': y_f,
-            'A': A,
-            'B': B,
-            'M': M,
-            'r_squared': r2,
-            'converged': converged
+            'y_initial': y_i, 'y_final': y_f,
+            'A': A, 'B': B, 'M': M,
+            'r_squared': r2, 'converged': converged,
         },
-        'windowed': wdf_out
+        'windowed': (t, y),   # arrays; parent builds the DataFrame
     }
 
 
@@ -768,6 +737,7 @@ def fit_single_robust(time_rel: np.ndarray, speed: np.ndarray, loss: str = 'hube
     try:
         # Robust fitting with specified loss
         result = least_squares(residuals, p0,
+                              jac=logistic_jac,
                               loss=loss,
                               bounds=(lower, upper),
                               max_nfev=20000,
@@ -930,6 +900,10 @@ class RichardsCurveFitterGUI:
         self.output_dir = None
         self.windowed_data = None
         
+        # RNG master seed — all bootstrap draws are derived from this via SeedSequence,
+        # so results are reproducible: same seed → identical outputs across runs.
+        self.master_seed = 12345
+
         # Behavioral context results
         self.behavioral_context_results = None
         self.behavioral_context_summary = None
@@ -1593,10 +1567,10 @@ class RichardsCurveFitterGUI:
                                 pass
 
                         # ── Draw ALL bootstrap resamples for this group in a single call ──
-                        # (statistically identical sampling — animals chosen with replacement,
-                        #  same N_group per replicate — just generated in one batch instead of
-                        #  one np.random.choice call per replicate)
-                        sample_idx = np.random.choice(n_animals, size=(n_bootstrap, actual_sample_size), replace=True)
+                        # Uses a local seeded RNG (not the global numpy state) so draws are
+                        # independent of fork-inherited worker state and reproducible.
+                        _off_rng = np.random.default_rng(self.master_seed)
+                        sample_idx = _off_rng.choice(n_animals, size=(n_bootstrap, actual_sample_size), replace=True)
 
                         # ── Scalar baselines: mean across sampled animals, vectorized over all replicates ──
                         bootstrap_means = scalar_means[sample_idx].mean(axis=1)  # shape (n_bootstrap,)
@@ -1925,24 +1899,73 @@ class RichardsCurveFitterGUI:
             self.log(f"    Starting {n_bootstrap} replicates using {n_cores} cores...")
             self.root.update()  # Force complete GUI update
             
-            # Prepare arguments for parallel processing
-            tasks = []
             trajectory_agg = str(self.bootstrap_pointwise_agg_var.get()).strip().lower()
             if trajectory_agg not in ('median', 'mean'):
                 trajectory_agg = 'median'
-            for bootstrap_iter in range(n_bootstrap):
-                tasks.append((bootstrap_iter, treatment, sex, genotype, actual_sample_size, 
-                             animal_list, windowed, trajectory_agg, self.window_before, self.window_after))
-            
-            # Run parallel bootstrap fitting with lower priority
-            with Pool(n_cores) as pool:
-                # Use imap_unordered for better performance and progress tracking
-                # chunksize=50 reduces overhead while maintaining responsiveness
+
+            # Precompute each animal's interpolated trace onto the fixed grid ONCE.
+            # Workers index into this matrix with fancy indexing — no per-task interpolation.
+            total_duration = self.window_before + self.window_after
+            n_grid = int(total_duration / 1.0) + 1
+            time_grid = np.linspace(-self.window_before, self.window_after, n_grid)
+            traces = np.full((n_animals, n_grid), np.nan, dtype=np.float64)
+            for i, (assay, track) in enumerate(animal_list):
+                wdf = windowed[(assay, track)]
+                if len(wdf) < 2:
+                    continue
+                try:
+                    traces[i, :] = np.interp(time_grid,
+                                             wdf['time_rel'].values,
+                                             wdf['speed'].values,
+                                             left=np.nan, right=np.nan)
+                except Exception:
+                    pass
+
+            # Compute reference fit from the full group (all animals, no resampling)
+            # to use as warm-start p0 for each bootstrap replicate.
+            p0_warm = None
+            try:
+                from scipy.optimize import least_squares as _ls
+                ref_agg = (np.nanmean(traces, axis=0) if trajectory_agg == 'mean'
+                           else np.nanmedian(traces, axis=0))
+                ref_valid = ~np.isnan(ref_agg)
+                if np.sum(ref_valid) >= 8:
+                    rt, ry = time_grid[ref_valid], ref_agg[ref_valid]
+                    ry_p95, ry_p05 = np.percentile(ry, 95), np.percentile(ry, 5)
+                    ry_range = ry_p95 - ry_p05
+                    ref_lower = [max(0, ry_p05 - 0.2*ry_range), max(0, ry_p05 - 0.2*ry_range),
+                                 1e-3, np.min(rt) - 60]
+                    ref_upper = [ry_p95 + 0.2*ry_range, ry_p95 + 0.2*ry_range,
+                                 10.0, np.max(rt) + 60]
+                    ref_p0 = [np.percentile(ry, 10), np.percentile(ry, 90), 0.1, 0.0]
+                    def _ref_res(p, t, y): return logistic_curve(t, *p) - y
+                    ref_result = _ls(_ref_res, ref_p0, jac=logistic_jac, loss='huber',
+                                     bounds=(ref_lower, ref_upper), max_nfev=20000,
+                                     args=(rt, ry))
+                    if ref_result.success:
+                        p0_warm = ref_result.x.tolist()
+            except Exception:
+                pass
+
+            task_seeds = _make_task_seeds(self.master_seed, n_bootstrap)
+            tasks = [(it, task_seeds[it]) for it in range(n_bootstrap)]
+
+            # Pool initializer ships the trace matrix to each worker once.
+            with Pool(n_cores,
+                      initializer=_init_bootstrap_worker,
+                      initargs=(traces, time_grid, trajectory_agg,
+                                actual_sample_size, treatment, sex, genotype,
+                                p0_warm)) as pool:
                 for task_result in pool.imap_unordered(_fit_single_bootstrap_replicate, tasks, chunksize=50):
-                    # Extract results
                     results.append(task_result['result'])
                     if task_result['windowed'] is not None:
-                        windowed_data_list.append(task_result['windowed'])
+                        t_arr, y_arr = task_result['windowed']
+                        rep = task_result['result']['bootstrap_replicate']
+                        windowed_data_list.append(pd.DataFrame({
+                            'time_rel': t_arr, 'speed': y_arr,
+                            'bootstrap_replicate': rep,
+                            'treatment': treatment, 'sex': sex, 'strain_genotype': genotype,
+                        }))
                     
                     fit_count += 1
                     

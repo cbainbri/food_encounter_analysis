@@ -29,6 +29,8 @@ import threading
 import queue
 
 # Optional: Segment Anything (SAM). App runs fine if not installed.
+# Let any op MPS lacks fall back to CPU instead of erroring (must be set before torch import).
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 try:
     from segment_anything import sam_model_registry, SamPredictor
     import torch
@@ -39,6 +41,19 @@ except Exception:
     SamPredictor = None
     torch = None
     print("SAM not installed. You can still load a mask PNG and process CSV.")
+
+
+def _sam_device():
+    """Pick the fastest torch device: NVIDIA CUDA / AMD ROCm (both report as cuda),
+    then Apple GPU (MPS), else CPU. SAM masks are identical across devices."""
+    if torch is None:
+        return "cpu"
+    if torch.cuda.is_available():
+        return "cuda"
+    mps = getattr(torch.backends, "mps", None)
+    if mps is not None and mps.is_available():
+        return "mps"
+    return "cpu"
 
 class AutoMaskNoseApp:
     def __init__(self, root):
@@ -252,7 +267,7 @@ class AutoMaskNoseApp:
                     missing, unexpected = model.load_state_dict(state, strict=False)
                     if missing or unexpected:
                         self.progress_queue.put(f"SAM state_dict: missing={len(missing)} unexpected={len(unexpected)}")
-                    device = "cuda" if (torch and torch.cuda.is_available()) else "cpu"
+                    device = _sam_device()
                     self.progress_queue.put(f"Moving SAM to {device.upper()}...")
                     model.to(device=device)
                     self.sam_predictor = SamPredictor(model)
@@ -295,7 +310,7 @@ class AutoMaskNoseApp:
                 missing, unexpected = model.load_state_dict(state, strict=False)
                 if missing or unexpected:
                     self.progress_queue.put(f"SAM state_dict: missing={len(missing)} unexpected={len(unexpected)}")
-                device = "cuda" if (torch and torch.cuda.is_available()) else "cpu"
+                device = _sam_device()
                 model.to(device=device)
                 self.sam_predictor = SamPredictor(model)
                 self.progress_queue.put(f"SAM loaded: {model_type} ({device.upper()})")

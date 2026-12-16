@@ -2301,10 +2301,17 @@ class RichardsCurveFitterGUI:
         plt.close()
     
     def plot_aggregate_curves(self, df_results, df_windowed, model_dir):
-        """Generate aggregate curve comparison plots per group"""
+        """Generate aggregate curve comparison plots per group.
+        
+        All groups are drawn on the same x (time) and y (speed, mm/s) limits,
+        taken from the data across every group's raw and bootstrap traces/CIs,
+        so the per-group PNGs can be compared directly.
+        """
         # Get ordered groups
         ordered_groups = create_hierarchical_groups(df_results)
         
+        # Pass 1: compute every group's traces (unchanged), then shared limits
+        group_plots = []
         for treatment, sex, genotype in ordered_groups:
             # Get bootstrap replicates for this group
             group_mask = (
@@ -2326,20 +2333,12 @@ class RichardsCurveFitterGUI:
             )
             group_data = df_windowed[data_mask]
             
-            # Create figure
-            fig, ax = plt.subplots(figsize=(10, 6))
-            
-            # Plot 1: Raw mean trace with CI
+            # Raw mean trace with CI
             mean_trace = group_data.groupby('time_rel')['speed'].agg(['mean', 'sem']).reset_index()
             ci_lower = mean_trace['mean'] - 1.96 * mean_trace['sem']
             ci_upper = mean_trace['mean'] + 1.96 * mean_trace['sem']
             
-            ax.plot(mean_trace['time_rel'], mean_trace['mean'], 'k-', 
-                   linewidth=2, label='Raw mean trace', alpha=0.7)
-            ax.fill_between(mean_trace['time_rel'], ci_lower, ci_upper, 
-                           color='gray', alpha=0.2, label='Raw 95% CI')
-            
-            # Plot 2: Bootstrap aggregate curve with CI
+            # Bootstrap aggregate curve with CI
             # Generate curves from all bootstrap replicates
             t_smooth = np.linspace(group_data['time_rel'].min(), group_data['time_rel'].max(), 500)
             bootstrap_curves = []
@@ -2355,6 +2354,43 @@ class RichardsCurveFitterGUI:
             ci_lower_boot = np.percentile(bootstrap_curves, 2.5, axis=0)
             ci_upper_boot = np.percentile(bootstrap_curves, 97.5, axis=0)
             
+            group_plots.append((treatment, sex, genotype, mean_trace, ci_lower, ci_upper,
+                                t_smooth, mean_curve, ci_lower_boot, ci_upper_boot))
+        
+        if not group_plots:
+            return
+        
+        # Shared axis limits from all groups' plotted data
+        x_vals = np.concatenate([np.concatenate([np.asarray(gp[3]['time_rel'], float), np.asarray(gp[6], float)])
+                                 for gp in group_plots])
+        y_vals = np.concatenate([np.concatenate([np.asarray(a, float).ravel() for a in
+                                                 (gp[3]['mean'], gp[4], gp[5], gp[7], gp[8], gp[9])])
+                                 for gp in group_plots])
+        x_vals = x_vals[np.isfinite(x_vals)]
+        y_vals = y_vals[np.isfinite(y_vals)]
+        shared_xlim = shared_ylim = None
+        if x_vals.size:
+            shared_xlim = (float(x_vals.min()), float(x_vals.max()))
+        if y_vals.size:
+            y_lo = min(0.0, float(y_vals.min()))
+            y_hi = float(y_vals.max())
+            pad = 0.05 * (y_hi - y_lo) if y_hi > y_lo else 0.05
+            shared_ylim = (y_lo - pad if y_lo < 0 else 0.0, y_hi + pad)
+            self.log(f"  Aggregate curves: shared speed axis {shared_ylim[0]:.3f}-{shared_ylim[1]:.3f} mm/s")
+        
+        # Pass 2: draw each group on the shared axes
+        for (treatment, sex, genotype, mean_trace, ci_lower, ci_upper,
+             t_smooth, mean_curve, ci_lower_boot, ci_upper_boot) in group_plots:
+            # Create figure
+            fig, ax = plt.subplots(figsize=(10, 6))
+            
+            # Plot 1: Raw mean trace with CI
+            ax.plot(mean_trace['time_rel'], mean_trace['mean'], 'k-', 
+                   linewidth=2, label='Raw mean trace', alpha=0.7)
+            ax.fill_between(mean_trace['time_rel'], ci_lower, ci_upper, 
+                           color='gray', alpha=0.2, label='Raw 95% CI')
+            
+            # Plot 2: Bootstrap aggregate curve with CI
             ax.plot(t_smooth, mean_curve, 'b-', linewidth=2, 
                    label='Bootstrap mean curve')
             ax.fill_between(t_smooth, ci_lower_boot, ci_upper_boot, 
@@ -2368,6 +2404,10 @@ class RichardsCurveFitterGUI:
                         fontsize=12, fontweight='bold')
             ax.legend(loc='best', fontsize=9)
             ax.grid(alpha=0.3)
+            if shared_xlim is not None:
+                ax.set_xlim(*shared_xlim)
+            if shared_ylim is not None:
+                ax.set_ylim(*shared_ylim)
             
             plt.tight_layout()
             

@@ -1661,11 +1661,8 @@ class RichardsCurveFitterGUI:
                 self.results_single = self.fit_bootstrap_model(df, windowed, n_bootstrap)
                 self.report_model_summary(self.results_single, "bootstrap")
             
-            # Behavioral Context Analysis (optional: requires OFF-food baseline)
-            if hasattr(self, 'off_food_results') and self.off_food_results is not None:
-                self.calculate_behavioral_context()
-            else:
-                self.log('\nSkipping behavioral context analysis (no OFF-food baseline loaded)')
+            # Behavioral Context Analysis (encounter always; detection only with OFF-food baseline)
+            self.calculate_behavioral_context()
             self.log("\n" + "="*70)
             self.log("ANALYSIS COMPLETE")
             self.log("="*70)
@@ -1744,11 +1741,15 @@ class RichardsCurveFitterGUI:
         elif model_type == "single":
             self.log("\nSkipping outlier animal filtering (disabled by user)")
         
-        # Add behavioral context if OFF-food data available (for individual mode)
-        if model_type == "single" and hasattr(self, 'off_food_results') and self.off_food_results is not None:
+        # Add behavioral context scores (individual mode).
+        # food_encounter_score needs only ON-food fits; food_detection_score needs OFF-food.
+        if model_type == "single":
             self.log("\nAdding behavioral context scores for individual animals...")
             df_results = self.add_behavioral_context(df_results, "single")
-            self.log(f"  Added food_detection_score and food_encounter_score columns")
+            if 'food_detection_score' in df_results.columns:
+                self.log(f"  Added food_detection_score and food_encounter_score columns")
+            else:
+                self.log(f"  Added food_encounter_score column (no OFF-food loaded - detection score skipped)")
         
         # Save CSV files with correct names for viewer compatibility
         df_results.to_csv(model_dir / "richards_fit_parameters.csv", index=False)
@@ -1796,8 +1797,8 @@ class RichardsCurveFitterGUI:
         metrics = (["y_initial","y_final","A","B","M"] if model_type=="single"
                    else ["y_initial","y_final","A","y1_i","y1_f","y2_f","delta1","delta2","B1","M1","nu1","B2","M2","nu2"])
         
-        if 'food_detection_score' in df_results.columns:
-            metrics.extend(["food_detection_score", "food_encounter_score"])
+        metrics.extend([c for c in ("food_detection_score", "food_encounter_score")
+                        if c in df_results.columns])
         
         plot_count = 0
         for m in metrics:
@@ -1989,17 +1990,21 @@ class RichardsCurveFitterGUI:
         self.log(f"\n  DEBUG: About to check behavioral context...")
         self.log(f"  DEBUG: df_results shape: {df_results.shape}")
         
-        # Calculate behavioral context scores if OFF-food data is available
-        if hasattr(self, 'off_food_results') and self.off_food_results is not None:
-            try:
+        # Calculate behavioral context scores.
+        # food_encounter_score needs only ON-food fits; food_detection_score needs OFF-food.
+        try:
+            if self._has_off_food_results():
                 self.log(f"  OFF-food results available: {len(self.off_food_results)} animals")
-                self.log("  Calculating behavioral context scores for bootstrap replicates...")
-                df_results = self.add_behavioral_context(df_results, "bootstrap")
+            else:
+                self.log("  No OFF-food baselines available - skipping detection score (encounter score still computed)")
+            self.log("  Calculating behavioral context scores for bootstrap replicates...")
+            df_results = self.add_behavioral_context(df_results, "bootstrap")
+            if 'food_detection_score' in df_results.columns:
                 self.log("  Added food_detection_score and food_encounter_score columns")
-            except Exception as e:
-                self.log(f"  ERROR while calculating behavioral context: {str(e)}")
-        else:
-            self.log("  No OFF-food baselines available - skipping detection/encounter metrics")
+            else:
+                self.log("  Added food_encounter_score column")
+        except Exception as e:
+            self.log(f"  ERROR while calculating behavioral context: {str(e)}")
         # Save CSV files
         df_results.to_csv(model_dir / "richards_fit_parameters.csv", index=False)
         df_windowed.to_csv(model_dir / "windowed_speed_data.csv", index=False)  # Bootstrap replicates (pooled samples)
@@ -2034,8 +2039,8 @@ class RichardsCurveFitterGUI:
         metrics = ["y_initial","y_final","A","B","M","nu"]
         
         # Add behavioral context scores if available
-        if 'food_detection_score' in df_results.columns:
-            metrics.extend(["food_detection_score", "food_encounter_score"])
+        metrics.extend([c for c in ("food_detection_score", "food_encounter_score")
+                        if c in df_results.columns])
         
         plot_count = 0
         for m in metrics:
@@ -2058,6 +2063,11 @@ class RichardsCurveFitterGUI:
         self.progress['value'] = 0
         self.root.update_idletasks()
         return df_results
+    
+    def _has_off_food_results(self):
+        """True if OFF-food baseline results exist (needed only for food_detection_score)."""
+        return (getattr(self, 'off_food_results', None) is not None
+                and len(self.off_food_results) > 0)
     
     def add_behavioral_context(self, df_results, model_mode):
         """
@@ -2086,13 +2096,18 @@ class RichardsCurveFitterGUI:
         
         group_cols = ['treatment', 'sex', 'strain_genotype']
         
+        # food_detection_score requires OFF-food baselines; food_encounter_score does not
+        has_off_food = self._has_off_food_results()
+        
         # Initialize score columns
-        df['food_detection_score'] = np.nan
+        if has_off_food:
+            df['food_detection_score'] = np.nan
         df['food_encounter_score'] = np.nan
         
         # Calculate OFF-food baselines (mean per group)
         # Both modes use the same logic here - just operating on different data
-        off_food_baselines = self.off_food_results.groupby(group_cols)['baseline_speed'].mean().to_dict()
+        off_food_baselines = (self.off_food_results.groupby(group_cols)['baseline_speed'].mean().to_dict()
+                              if has_off_food else {})
         
         # Calculate ON-food baselines (mean y_initial per group)
         on_food_baselines = df[converged_mask].groupby(group_cols)['y_initial'].mean().to_dict()
@@ -2135,8 +2150,8 @@ class RichardsCurveFitterGUI:
         if model_type in ("single", "bootstrap"):
             params_to_summarize = ['y_initial', 'y_final', 'A', 'B', 'M']
             # Add behavioral context scores if present
-            if 'food_detection_score' in converged.columns:
-                params_to_summarize.extend(['food_detection_score', 'food_encounter_score'])
+            params_to_summarize.extend([c for c in ('food_detection_score', 'food_encounter_score')
+                                        if c in converged.columns])
         elif model_type == "double":
             params_to_summarize = ['y1_i', 'y1_f', 'y2_f', 'delta1', 'delta2', 
                                    'B1', 'M1', 'nu1', 'B2', 'M2', 'nu2']
@@ -2553,11 +2568,12 @@ class RichardsCurveFitterGUI:
     
     def calculate_behavioral_context(self):
         """Calculate food detection and food encounter behavioral contexts"""
-        # OFF-food is optional; only compute detection/encounter metrics if OFF-food baselines exist
-        if not (hasattr(self, 'off_food_results') and self.off_food_results is not None and len(self.off_food_results) > 0):
-            self.log("\nSkipping behavioral context analysis (no OFF-food baseline loaded)")
-            return
-        mode = 'both'
+        # OFF-food is optional: food detection context needs it, food encounter context does not
+        if self._has_off_food_results():
+            mode = 'both'
+        else:
+            mode = 'on_food_only'
+            self.log("\nNo OFF-food baseline loaded - behavioral context will include food encounter only")
         
         self.log("\n" + "="*70)
         self.log("BEHAVIORAL CONTEXT ANALYSIS")
@@ -2708,7 +2724,7 @@ class RichardsCurveFitterGUI:
         self.save_behavioral_context_results()
         
         # Generate plots
-        self.plot_behavioral_context()
+        self.plot_behavioral_context(mode)
         
         self.log("\n" + "="*70)
         self.log("BEHAVIORAL CONTEXT ANALYSIS COMPLETE")
@@ -2781,11 +2797,12 @@ class RichardsCurveFitterGUI:
         self.behavioral_context_summary.to_csv(summary_path, index=False)
         self.log(f"Saved group summary: {summary_path.name}")
     
-    def plot_behavioral_context(self):
-        """Generate plots for behavioral context analysis"""
-        context_dir = self.output_dir / "behavioral_context"
+    def plot_behavioral_context(self, mode):
+        """Generate plots for behavioral context analysis.
         
-        mode = self.context_mode.get()
+        mode: 'both' (OFF-food loaded: encounter + detection plots) or 'on_food_only'
+        """
+        context_dir = self.output_dir / "behavioral_context"
         
         # Get hierarchically ordered groups from the results data
         ordered_group_tuples = create_hierarchical_groups(self.behavioral_context_results)
@@ -2897,7 +2914,7 @@ class RichardsCurveFitterGUI:
             plt.savefig(context_dir / "detection_vs_encounter_scatter.png", dpi=150, bbox_inches='tight')
             plt.close()
         
-        self.log(f"Saved {3 if mode == 'both' else 2} behavioral context plots")
+        self.log(f"Saved {3 if mode == 'both' else 1} behavioral context plots")
     
     def save_results(self):
         """Save preprocessing summary (main results already saved during analysis)"""
@@ -2982,9 +2999,11 @@ class RichardsCurveFitterGUI:
             param_cols = ['y_initial', 'y_final', 'A', 'B', 'M']
             
             # Add behavioral context scores if they exist
-            if 'food_detection_score' in self.results_single.columns:
-                param_cols.extend(['food_detection_score', 'food_encounter_score'])
-                self.log("  Including behavioral context scores (food_detection_score, food_encounter_score)")
+            score_cols = [c for c in ('food_detection_score', 'food_encounter_score')
+                          if c in self.results_single.columns]
+            if score_cols:
+                param_cols.extend(score_cols)
+                self.log(f"  Including behavioral context scores ({', '.join(score_cols)})")
             
             for _, row in self.results_single.iterrows():
                 for param in param_cols:
